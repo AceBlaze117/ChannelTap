@@ -73,7 +73,7 @@ jobs:
           b/bin/Release/engine_test t nodevice 2>&1 | tee log
       - name: pluginval
         run: |
-          curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_macOS.zip"
+          curl -fsSL --retry 5 --retry-all-errors -o pv.zip "$PLUGINVAL/pluginval_macOS.zip"
           unzip -q pv.zip -d pv
           pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log
       - name: Package
@@ -106,7 +106,7 @@ jobs:
           sudo apt-get install -y build-essential cmake pkg-config libx11-dev libx11-xcb-dev libxcb-util-dev libxcb-cursor-dev \
             libxcb-keysyms1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig1-dev \
             libcairo2-dev libpango1.0-dev libglib2.0-dev libgtkmm-3.0-dev libsqlite3-dev libexpat1-dev libwayland-dev \
-            wayland-protocols xvfb pulseaudio
+            wayland-protocols xvfb pulseaudio gdb
       - name: Configure
         run: cmake -S . -B b -DCMAKE_BUILD_TYPE=Release 2>&1 | tee log
       - name: Build
@@ -122,9 +122,13 @@ jobs:
           b/bin/Release/engine_test t 2>&1 | tee log || { pactl list sinks short >> log; exit 1; }
       - name: pluginval
         run: |
-          curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_Linux.zip"
+          curl -fsSL --retry 5 --retry-all-errors -o pv.zip "$PLUGINVAL/pluginval_Linux.zip"
           unzip -q pv.zip -d pv
-          xvfb-run -a pv/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log
+          xvfb-run -a pv/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log || {
+            xvfb-run -a gdb -batch -ex run -ex 'bt 25' -ex 'info threads' --args pv/pluginval --strictness-level 10 --validate-in-process --validate "$PWD/b/VST3/Release/ChannelTap.vst3" > gdb.txt 2>&1 || true
+            grep -E '^#|received signal|^\*|Thread ' gdb.txt | tail -n 30 > log
+            exit 1
+          }
       - name: Package
         run: |
           mkdir pkg
