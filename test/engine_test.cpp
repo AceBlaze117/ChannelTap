@@ -185,12 +185,15 @@ int main (int argc, char** argv)
 		std::vector<float> z ((size_t)(sr / 100), 0.f); // silence, 10 ms blocks paced by the clock
 		const auto t0 = std::chrono::steady_clock::now ();
 		const double secs = 6;
+		double atHalf = 0; // a device may take a moment to start; after that it must run without gaps
 		for (int k = 0; k < secs * 100;)
 		{
 			if (std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count () * 100 > k)
 			{
 				e.push (z.data (), z.data (), z.size (), false);
 				++k;
+				if (k == 300)
+					atHalf = e.framesDone () / sr;
 				if (k % 50 == 0)
 					printf (" %.2f", e.framesDone () / sr); // progress every half second
 			}
@@ -199,7 +202,8 @@ int main (int argc, char** argv)
 		}
 		const double played = e.framesDone () / sr;
 		printf ("\ndevice %.0f Hz: played %.2f of %.0f s, lost %llu, status: %s\n", sr, played, secs, (unsigned long long)e.framesLost (), e.status ().c_str ());
-		CHECK (e.isRunning ()); CHECK (played > secs - 0.7 && e.framesLost () == 0);
+		CHECK (e.isRunning ()); CHECK (played > secs - 2.6 && e.framesLost () == 0);
+		CHECK (fabs (played - atHalf - secs / 2) < 0.15);
 		e.stop ();
 	}
 	printf (failures ? "FAILED: %d\n" : "ALL PASSED\n", failures);
