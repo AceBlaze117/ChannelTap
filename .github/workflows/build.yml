@@ -125,7 +125,7 @@ jobs:
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o pv.zip "$PLUGINVAL/pluginval_Linux.zip"
           unzip -q pv.zip -d pv
-          xvfb-run -a pv/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log || {
+          xvfb-run -a pv/pluginval --repeat 5 --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log || {
             xvfb-run -a gdb -batch -ex run -ex 'bt 25' -ex 'info threads' --args pv/pluginval --strictness-level 10 --validate-in-process --validate "$PWD/b/VST3/Release/ChannelTap.vst3" > gdb.txt 2>&1 || true
             grep -E '^#|received signal|^\*|Thread ' gdb.txt | tail -n 30 > log
             exit 1
