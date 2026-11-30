@@ -18,6 +18,8 @@
 #if SMTG_OS_LINUX
 #include "base/source/fobject.h"
 #include "vstgui/lib/platform/linux/irunloop.h"
+#include "vstgui/lib/platform/linux/linuxfactory.h"
+#include "vstgui/lib/platform/platformfactory.h"
 #include "vstgui/lib/platform/platform_x11.h"
 #include "x11_cleanup.h"
 
@@ -63,6 +65,7 @@ class RunLoop : public VSTGUI::IRunLoop, public VSTGUI::AtomicReferenceCounted
 
 public:
 	explicit RunLoop (FUnknown* host) : loop (host) {}
+	bool valid () const { return loop != nullptr; }
 	bool registerEventHandler (int fd, VSTGUI::IEventHandler* g) override
 	{
 		auto h = owned (new Event);
@@ -77,7 +80,12 @@ public:
 		for (size_t i = 0; loop && i < events.size (); ++i)
 			if (events[i]->gui == g)
 			{
+				// Some hosts (JUCE) still deliver an event queued before this call. The handler must not be
+				// deleted: it is kept, doing nothing. This is one small object per closed window.
+				static std::vector<IPtr<Event>> retired;
 				loop->unregisterEventHandler (events[i]);
+				events[i]->gui = nullptr;
+				retired.push_back (events[i]);
 				events.erase (events.begin () + i);
 				return true;
 			}
@@ -109,6 +117,34 @@ private:
 	std::vector<IPtr<Timer>> timers;
 	FUnknownPtr<Linux::IRunLoop> loop;
 };
+#endif
+
+#if SMTG_OS_LINUX
+// VSTGUI uses one event loop for all windows of this plugin. It must be set before the first window
+// opens; the SDK's own one (if any) is put back after the last window has closed.
+static VSTGUI::SharedPointer<VSTGUI::IRunLoop> gSdkLoop;
+static bool installLoop (FUnknown* frameHost, FUnknown* contextHost)
+{
+	auto* f = VSTGUI::getPlatformFactory ().asLinuxFactory ();
+	if (!f)
+		return false;
+	if (gOpenWindows > 0)
+		return true;
+	auto loop = VSTGUI::makeOwned<RunLoop> (frameHost);
+	if (!loop->valid ())
+		loop = VSTGUI::makeOwned<RunLoop> (contextHost);
+	if (!loop->valid ())
+		return false; // the host offers no event loop, so there can be no window
+	gSdkLoop = f->getRunLoop ();
+	f->setRunLoop (loop);
+	return true;
+}
+static void removeLoop ()
+{
+	if (auto* f = VSTGUI::getPlatformFactory ().asLinuxFactory ())
+		f->setRunLoop (gSdkLoop);
+	gSdkLoop = nullptr;
+}
 #endif
 
 class Plugin;
@@ -329,11 +365,15 @@ bool PLUGIN_API View::open (void* parent, const ui::PlatformType& type)
 {
 	if (frame)
 		return false;
+#if SMTG_OS_LINUX
+	if (!installLoop (plugFrame, plug->getHostContext ()))
+		return false;
+#endif
 	frame = new ui::CFrame (ui::CRect (0, 0, W, H), this);
 	frame->setBackgroundColor (kBack);
 #if SMTG_OS_LINUX
 	ui::X11::FrameConfig x11config;
-	x11config.runLoop = ui::owned (new RunLoop (plugFrame));
+	x11config.runLoop = ui::getPlatformFactory ().asLinuxFactory ()->getRunLoop ();
 	const bool ok = frame->open (parent, type, &x11config);
 #else
 	const bool ok = frame->open (parent, type);
@@ -342,6 +382,10 @@ bool PLUGIN_API View::open (void* parent, const ui::PlatformType& type)
 	{
 		frame->forget ();
 		frame = nullptr;
+#if SMTG_OS_LINUX
+		if (gOpenWindows == 0)
+			removeLoop ();
+#endif
 		return false;
 	}
 #if SMTG_OS_LINUX
@@ -379,9 +423,15 @@ void PLUGIN_API View::close ()
 	if (frame)
 	{
 #if SMTG_OS_LINUX
-		X11Cleanup cleanup (--gOpenWindows == 0);
-#endif
+		{
+			X11Cleanup cleanup (--gOpenWindows == 0);
+			frame->forget ();
+		}
+		if (gOpenWindows == 0)
+			removeLoop ();
+#else
 		frame->forget (); // also destroys the controls
+#endif
 		frame = nullptr;
 	}
 }
