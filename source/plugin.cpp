@@ -19,6 +19,9 @@
 #include "base/source/fobject.h"
 #include "vstgui/lib/platform/linux/irunloop.h"
 #include "vstgui/lib/platform/platform_x11.h"
+#include "x11_cleanup.h"
+
+static int gOpenWindows = 0; // main thread only
 #endif
 
 using namespace Steinberg;
@@ -341,6 +344,9 @@ bool PLUGIN_API View::open (void* parent, const ui::PlatformType& type)
 		frame = nullptr;
 		return false;
 	}
+#if SMTG_OS_LINUX
+	++gOpenWindows;
+#endif
 	label ("ChannelTap", 14, 8, 300, 26, 17)->setFontColor (kTitle);
 	label ("Output to", 14, 44, 66, 20);
 	mode = menu (idMode, 84, 42, 130);
@@ -372,6 +378,9 @@ void PLUGIN_API View::close ()
 	path = state = nullptr;
 	if (frame)
 	{
+#if SMTG_OS_LINUX
+		X11Cleanup cleanup (--gOpenWindows == 0);
+#endif
 		frame->forget (); // also destroys the controls
 		frame = nullptr;
 	}

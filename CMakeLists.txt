@@ -73,7 +73,12 @@ target_link_libraries(ChannelTap PRIVATE sdk vstgui_support ${device_libs})
 target_compile_definitions(ChannelTap PRIVATE CHANNELTAP_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     target_compile_definitions(ChannelTap PRIVATE UNICODE _UNICODE NOMINMAX)
-elseif(APPLE)
+elseif(NOT APPLE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb cairo-xcb)
+    target_sources(ChannelTap PRIVATE source/x11_cleanup.h source/x11_cleanup.cpp)
+    target_link_libraries(ChannelTap PRIVATE PkgConfig::XCB)
+else()
     smtg_target_set_bundle(ChannelTap
         BUNDLE_IDENTIFIER "io.github.aceblaze117.channeltap"
         COMPANY_NAME "ChannelTap"
