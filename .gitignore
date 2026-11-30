@@ -1,0 +1,8 @@
+/b/
+/build/
+/out/
+/.vs/
+/vst3sdk/
+*.log
+*.user
+*.wav
