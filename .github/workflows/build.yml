@@ -48,15 +48,17 @@ jobs:
           path: ChannelTap-win64.zip
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B b -G Xcode -DSMTG_CODE_SIGN_IDENTITY_MAC=-
+        run: cmake -S . -B b -G Xcode -DSMTG_CODE_SIGN_IDENTITY_MAC=- 2>&1 | tee log
       - name: Build
         run: |
-          set -o pipefail
-          cmake --build b --config Release --target ChannelTap engine_test validator -- -quiet
+          cmake --build b --config Release --target ChannelTap engine_test validator -- -quiet 2>&1 | tee log
       - name: Universal and signed (ad hoc)
         run: |
           codesign --force --deep --sign - b/VST3/Release/ChannelTap.vst3
@@ -64,16 +66,16 @@ jobs:
           lipo -archs b/VST3/Release/ChannelTap.vst3/Contents/MacOS/ChannelTap | tee archs.txt
           grep -q x86_64 archs.txt && grep -q arm64 archs.txt
       - name: VST3 validator
-        run: b/bin/Release/validator b/VST3/Release/ChannelTap.vst3
+        run: b/bin/Release/validator b/VST3/Release/ChannelTap.vst3 2>&1 | tee log
       - name: Engine tests (no audio device here)
         run: |
           mkdir t
-          b/bin/Release/engine_test t nodevice
+          b/bin/Release/engine_test t nodevice 2>&1 | tee log
       - name: pluginval
         run: |
           curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_macOS.zip"
           unzip -q pv.zip -d pv
-          pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3"
+          pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log
       - name: Package
         run: |
           mkdir pkg
@@ -81,6 +83,11 @@ jobs:
           cp LICENSE pkg/LICENSE.txt
           cp THIRD-PARTY.txt README.md pkg/
           ditto -c -k pkg ChannelTap-macos-universal.zip
+      - name: Show the end of the log on failure
+        if: failure()
+        run: |
+          msg=$(tail -n 30 log | cut -c1-300)
+          echo "::error::${msg//$'\n'/%0A}"
       - uses: actions/upload-artifact@v4
         with:
           name: ChannelTap-macos-universal
@@ -88,6 +95,9 @@ jobs:
 
   linux:
     runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Libraries
@@ -98,23 +108,23 @@ jobs:
             libcairo2-dev libpango1.0-dev libglib2.0-dev libgtkmm-3.0-dev libsqlite3-dev libexpat1-dev libwayland-dev \
             wayland-protocols xvfb pulseaudio
       - name: Configure
-        run: cmake -S . -B b -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B b -DCMAKE_BUILD_TYPE=Release 2>&1 | tee log
       - name: Build
-        run: cmake --build b --target ChannelTap engine_test validator -j 4
+        run: cmake --build b --target ChannelTap engine_test validator -j 4 2>&1 | tee log
       - name: VST3 validator
-        run: b/bin/Release/validator b/VST3/Release/ChannelTap.vst3
+        run: b/bin/Release/validator b/VST3/Release/ChannelTap.vst3 2>&1 | tee log
       - name: Engine tests (device test plays into a virtual PulseAudio device)
         run: |
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name=test
           pactl set-default-sink test
           mkdir t
-          b/bin/Release/engine_test t
+          b/bin/Release/engine_test t 2>&1 | tee log
       - name: pluginval
         run: |
           curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_Linux.zip"
           unzip -q pv.zip -d pv
-          xvfb-run -a pv/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3"
+          xvfb-run -a pv/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3" 2>&1 | tee log
       - name: Package
         run: |
           mkdir pkg
@@ -122,6 +132,11 @@ jobs:
           cp LICENSE pkg/LICENSE.txt
           cp THIRD-PARTY.txt README.md pkg/
           (cd pkg && zip -qr ../ChannelTap-linux-x64.zip .)
+      - name: Show the end of the log on failure
+        if: failure()
+        run: |
+          msg=$(tail -n 30 log | cut -c1-300)
+          echo "::error::${msg//$'\n'/%0A}"
       - uses: actions/upload-artifact@v4
         with:
           name: ChannelTap-linux-x64
