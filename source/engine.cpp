@@ -1,15 +1,79 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "engine.h"
 
-#include <windows.h>
-#include <mmdeviceapi.h>
-#include <audioclient.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
+#ifdef _WIN32
+#include <share.h>
+#endif
+
 namespace channeltap {
+
+using Clock = std::chrono::steady_clock;
+static void sleepMs (int ms) { std::this_thread::sleep_for (std::chrono::milliseconds (ms)); }
+
+//---------------------------------------------------------------- text
+std::u16string toUtf16 (const std::string& s)
+{
+	std::u16string out;
+	for (size_t i = 0; i < s.size ();)
+	{
+		const unsigned char c = (unsigned char)s[i++];
+		const int extra = c < 0x80 ? 0 : c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : -1;
+		if (extra < 0)
+			continue; // stray continuation byte
+		uint32_t v = extra == 0 ? c : c & (0x3f >> extra);
+		int k = 0;
+		for (; k < extra && i < s.size () && ((unsigned char)s[i] & 0xc0) == 0x80; ++k)
+			v = (v << 6) | ((unsigned char)s[i++] & 0x3f);
+		if (k < extra)
+			v = 0xfffd;
+		if (v >= 0x10000 && v <= 0x10ffff)
+		{
+			v -= 0x10000;
+			out += (char16_t)(0xd800 + (v >> 10));
+			out += (char16_t)(0xdc00 + (v & 0x3ff));
+		}
+		else
+			out += (char16_t)(v > 0x10ffff ? 0xfffd : v);
+	}
+	return out;
+}
+std::string toUtf8 (const std::u16string& s)
+{
+	std::string out;
+	for (size_t i = 0; i < s.size (); ++i)
+	{
+		uint32_t v = s[i];
+		if (v >= 0xd800 && v < 0xdc00 && i + 1 < s.size () && s[i + 1] >= 0xdc00 && s[i + 1] < 0xe000)
+			v = 0x10000 + ((v - 0xd800) << 10) + (s[++i] - 0xdc00);
+		if (v < 0x80)
+			out += (char)v;
+		else if (v < 0x800)
+		{
+			out += (char)(0xc0 | (v >> 6));
+			out += (char)(0x80 | (v & 0x3f));
+		}
+		else if (v < 0x10000)
+		{
+			out += (char)(0xe0 | (v >> 12));
+			out += (char)(0x80 | ((v >> 6) & 0x3f));
+			out += (char)(0x80 | (v & 0x3f));
+		}
+		else
+		{
+			out += (char)(0xf0 | (v >> 18));
+			out += (char)(0x80 | ((v >> 12) & 0x3f));
+			out += (char)(0x80 | ((v >> 6) & 0x3f));
+			out += (char)(0x80 | (v & 0x3f));
+		}
+	}
+	return out;
+}
 
 //---------------------------------------------------------------- queue
 size_t StereoFifo::push (const float* L, const float* R, size_t n)
@@ -45,25 +109,94 @@ void StereoFifo::skipTo (size_t keep)
 		r.store (r.load (std::memory_order_relaxed) + (a - keep), std::memory_order_release);
 }
 
+//---------------------------------------------------------------- device reader
+DriftReader::DriftReader (StereoFifo& f, int bufferMs, uint32_t sr)
+: fifo (f), rate (sr), target ((std::max) (1.0, bufferMs * (double)sr / 1000.0)), level (target), in (512 * 2)
+{
+}
+size_t DriftReader::render (float* o, size_t n)
+{
+	const size_t avail = fifo.available () + (inLen - inPos);
+	if (avail > (size_t)(target * 4) + rate / 2)
+		fifo.skipTo ((size_t)target);
+	level += 0.02 * ((double)avail - level);
+	const double adj = (std::min) ((std::max) ((level - target) / target * 0.01, -0.005), 0.005);
+	if (waiting && avail >= (size_t)target)
+	{
+		waiting = false;
+		level = target;
+	}
+	size_t i = 0;
+	for (; !waiting && i < n; ++i)
+	{
+		phase += 1.0 + adj;
+		while (phase >= 1.0)
+		{
+			if (inPos == inLen)
+			{
+				inLen = fifo.pop (in.data (), 512);
+				inPos = 0;
+				if (inLen == 0)
+				{
+					waiting = true;
+					break;
+				}
+			}
+			memmove (h[0], h[1], sizeof (float) * 6);
+			h[3][0] = in[2 * inPos];
+			h[3][1] = in[2 * inPos + 1];
+			++inPos;
+			phase -= 1.0;
+		}
+		if (waiting)
+			break;
+		const float t = (float)phase;
+		for (int c = 0; c < 2; ++c) // 4-point Hermite
+		{
+			const float a = h[0][c], b = h[1][c], d = h[2][c], e = h[3][c];
+			const float c1 = 0.5f * (d - a);
+			const float c2 = a - 2.5f * b + 2.f * d - 0.5f * e;
+			const float c3 = 0.5f * (e - a) + 1.5f * (b - d);
+			o[2 * i + c] = ((c3 * t + c2) * t + c1) * t + b;
+		}
+	}
+	const size_t real = i;
+	for (; i < n; ++i)
+		o[2 * i] = o[2 * i + 1] = 0.f;
+	if (waiting)
+		phase = 0;
+	return real;
+}
+
 //---------------------------------------------------------------- WAV
 namespace {
 
+// Opens a file that must not exist yet.
+FILE* createNew (const std::string& path, bool& exists)
+{
+	errno = 0;
+#ifdef _WIN32
+	const std::u16string p = toUtf16 (path);
+	FILE* f = _wfsopen ((const wchar_t*)p.c_str (), L"w+bx", _SH_DENYWR);
+#else
+	FILE* f = fopen (path.c_str (), "w+bx");
+#endif
+	exists = !f && errno == EEXIST;
+	return f;
+}
+
 struct WavFile
 {
-	HANDLE h = INVALID_HANDLE_VALUE;
-	Depth depth;
-	uint32_t sr;
+	FILE* f = nullptr;
+	Depth depth = Depth::Int24;
+	uint32_t sr = 44100;
 	uint64_t bytes = 0;
-	uint32_t headerLen = 0;
 	uint32_t seed = 0x12345678;
+	std::vector<uint8_t> buf;
 
 	int width () const { return depth == Depth::Int16 ? 2 : depth == Depth::Int24 ? 3 : 4; }
+	bool put (const void* p, size_t n) { return n == 0 || fwrite (p, 1, n, f) == n; }
 
-	bool put (const void* p, size_t n)
-	{
-		DWORD wr = 0;
-		return n == 0 || (WriteFile (h, p, (DWORD)n, &wr, nullptr) && wr == n);
-	}
 	// Space for a ds64 chunk is reserved up front (as JUNK), so a file that passes 4 GB becomes RF64.
 	bool header ()
 	{
@@ -83,13 +216,13 @@ struct WavFile
 		u64 (big ? riff : 0); u64 (big ? bytes : 0); u64 (big ? bytes / align : 0); u32 (0);
 		tag ("fmt "); u32 (fmtLen); u16 (flt ? 3 : 1); u16 (2); u32 (sr); u32 (sr * align);
 		u16 (align); u16 (width () * 8);
-		if (flt) { u16 (0); tag ("fact"); u32 (4); u32 ((uint32_t)(std::min<uint64_t>) (bytes / align, 0xffffffffu)); }
+		if (flt)
+		{
+			u16 (0);
+			tag ("fact"); u32 (4); u32 ((uint32_t)(std::min<uint64_t>) (bytes / align, 0xffffffffu));
+		}
 		tag ("data"); u32 (big ? 0xffffffffu : (uint32_t)bytes);
-		headerLen = (uint32_t)b.size ();
-		LARGE_INTEGER zero {}, end {};
-		if (!SetFilePointerEx (h, zero, nullptr, FILE_BEGIN) || !put (b.data (), b.size ()))
-			return false;
-		return SetFilePointerEx (h, end, nullptr, FILE_END) != 0;
+		return fseek (f, 0, SEEK_SET) == 0 && put (b.data (), b.size ()) && fseek (f, 0, SEEK_END) == 0 && fflush (f) == 0;
 	}
 	float rnd ()
 	{
@@ -99,13 +232,14 @@ struct WavFile
 	bool write (const float* x, size_t frames)
 	{
 		const size_t n = frames * 2;
-		std::vector<uint8_t> b (n * width ());
-		uint8_t* p = b.data ();
+		buf.resize (n * width ());
+		uint8_t* p = buf.data ();
 		auto store = [&] (double v, double scale, int w) {
 			v = std::isfinite (v) ? std::floor (v + 0.5) : 0.0;
 			v = (std::min) ((std::max) (v, -scale), scale - 1);
 			const int64_t s = (int64_t)v;
-			for (int i = 0; i < w; ++i) *p++ = (uint8_t)(s >> (8 * i));
+			for (int i = 0; i < w; ++i)
+				*p++ = (uint8_t)(s >> (8 * i));
 		};
 		for (size_t i = 0; i < n; ++i)
 		{
@@ -117,64 +251,21 @@ struct WavFile
 				case Depth::Float32: memcpy (p, &x[i], 4); p += 4; break;
 			}
 		}
-		if (!put (b.data (), b.size ()))
+		if (!put (buf.data (), buf.size ()))
 			return false;
-		bytes += b.size ();
+		bytes += buf.size ();
 		return true;
 	}
 };
 
-std::wstring fmtSeconds (const wchar_t* f, double s)
+std::string fmtSeconds (const char* f, double s)
 {
-	wchar_t t[96];
-	swprintf_s (t, f, s);
+	char t[96];
+	snprintf (t, sizeof (t), f, s);
 	return t;
 }
 
-template <class T> struct Com
-{
-	T* p = nullptr;
-	~Com () { if (p) p->Release (); }
-	T* operator-> () { return p; }
-	T** operator& () { return &p; }
-};
-
 } // namespace
-
-//---------------------------------------------------------------- device list
-std::vector<DeviceInfo> listDevices ()
-{
-	std::vector<DeviceInfo> out;
-	const HRESULT co = CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
-	{
-		Com<IMMDeviceEnumerator> en;
-		Com<IMMDeviceCollection> col;
-		UINT n = 0;
-		if (SUCCEEDED (CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof (IMMDeviceEnumerator), (void**)&en)) &&
-		    SUCCEEDED (en->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE, &col)) && SUCCEEDED (col->GetCount (&n)))
-		{
-			for (UINT i = 0; i < n; ++i)
-			{
-				Com<IMMDevice> d;
-				Com<IPropertyStore> ps;
-				LPWSTR id = nullptr;
-				if (FAILED (col->Item (i, &d)) || FAILED (d->GetId (&id)))
-					continue;
-				DeviceInfo info {id, id};
-				CoTaskMemFree (id);
-				PROPVARIANT v;
-				PropVariantInit (&v);
-				if (SUCCEEDED (d->OpenPropertyStore (STGM_READ, &ps)) && SUCCEEDED (ps->GetValue (PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR)
-					info.name = v.pwszVal;
-				PropVariantClear (&v);
-				out.push_back (info);
-			}
-		}
-	}
-	if (SUCCEEDED (co))
-		CoUninitialize ();
-	return out;
-}
 
 //---------------------------------------------------------------- engine
 Engine::Engine () : fifo (1u << 19) {}
@@ -182,8 +273,8 @@ Engine::~Engine () { stop (); }
 
 Settings Engine::settings () const { std::lock_guard<std::mutex> g (lock); return cfg; }
 void Engine::setSettings (const Settings& s) { std::lock_guard<std::mutex> g (lock); cfg = s; error.clear (); }
-std::wstring Engine::currentFile () const { std::lock_guard<std::mutex> g (lock); return filePath; }
-void Engine::fail (const std::wstring& t)
+std::string Engine::currentFile () const { std::lock_guard<std::mutex> g (lock); return filePath; }
+void Engine::fail (const std::string& t)
 {
 	std::lock_guard<std::mutex> g (lock);
 	error = t;
@@ -196,7 +287,7 @@ void Engine::setSampleRate (double sr)
 	if (running)
 	{
 		stop ();
-		fail (L"Stopped: the sample rate changed");
+		fail ("Stopped: the sample rate changed");
 	}
 	rate = sr;
 }
@@ -218,31 +309,33 @@ bool Engine::start ()
 	{
 		if (s.path.empty ())
 		{
-			fail (L"Choose a file first");
+			fail ("Choose a file first");
 			return false;
 		}
-		std::wstring stem = s.path, ext = L".wav";
-		if (stem.size () > 4 && _wcsicmp (stem.c_str () + stem.size () - 4, L".wav") == 0)
-			stem.resize (stem.size () - 4);
-		HANDLE h = INVALID_HANDLE_VALUE;
-		std::wstring name;
-		DWORD err = 0;
-		for (int take = 1; take < 10000; ++take)
+		std::string stem = s.path;
+		if (stem.size () > 4)
 		{
-			wchar_t num[16] = L"";
-			if (take > 1)
-				swprintf_s (num, L"_%03d", take);
-			name = stem + num + ext;
-			h = CreateFileW (name.c_str (), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (h != INVALID_HANDLE_VALUE)
-				break;
-			err = GetLastError ();
-			if (err != ERROR_FILE_EXISTS)
-				break;
+			std::string end = stem.substr (stem.size () - 4);
+			for (char& c : end)
+				if (c >= 'A' && c <= 'Z')
+					c = (char)(c + 32);
+			if (end == ".wav")
+				stem.resize (stem.size () - 4);
 		}
-		if (h == INVALID_HANDLE_VALUE)
+		FILE* f = nullptr;
+		std::string name;
+		bool exists = true;
+		for (int take = 1; take < 10000 && !f && exists; ++take)
 		{
-			fail (err == ERROR_FILE_EXISTS ? L"Too many takes with this name" : L"Cannot create the file");
+			char num[16] = "";
+			if (take > 1)
+				snprintf (num, sizeof (num), "_%03d", take);
+			name = stem + num + ".wav";
+			f = createNew (name, exists);
+		}
+		if (!f)
+		{
+			fail (exists ? "Too many takes with this name" : "Cannot create the file");
 			return false;
 		}
 		{
@@ -252,7 +345,7 @@ bool Engine::start ()
 		deviceMode = false;
 		fifo.skipTo (0);
 		running = true;
-		worker = std::thread (&Engine::fileThread, this, (void*)h, name, s.depth, sr);
+		worker = std::thread (&Engine::fileThread, this, f, s.depth, sr);
 	}
 	else
 	{
@@ -284,16 +377,15 @@ void Engine::push (const float* L, const float* R, size_t n, bool offline)
 		pos += fifo.push (L + pos, R + pos, n - pos);
 		if (pos == n || !offline || wait > 5000 || !running)
 			break;
-		Sleep (1);
+		sleepMs (1);
 	}
 	if (pos < n)
 		lost += n - pos;
 }
 
-std::wstring Engine::status () const
+std::string Engine::status () const
 {
-	const Settings s = settings ();
-	std::wstring err;
+	std::string err;
 	{
 		std::lock_guard<std::mutex> g (lock);
 		err = error;
@@ -301,31 +393,27 @@ std::wstring Engine::status () const
 	if (!err.empty ())
 		return err;
 	const double sec = rate > 0 ? (double)done.load () / rate : 0;
-	std::wstring t;
+	std::string t;
 	if (running)
-		t = fmtSeconds (deviceMode ? L"Playing, %.1f s" : L"Recording, %.1f s written", sec);
+		t = fmtSeconds (deviceMode ? "Playing, %.1f s" : "Recording, %.1f s written", sec);
 	else if (done > 0)
-		t = fmtSeconds (deviceMode ? L"Stopped, %.1f s played" : L"Stopped, %.1f s written", sec);
+		t = fmtSeconds (deviceMode ? "Stopped, %.1f s played" : "Stopped, %.1f s written", sec);
 	else
-		t = L"Stopped";
+		t = "Stopped";
 	if (lost > 0)
-	{
-		wchar_t b[64];
-		swprintf_s (b, L"  (%llu samples lost!)", (unsigned long long)lost.load ());
-		t += b;
-	}
+		t += "  (" + std::to_string (lost.load ()) + " samples lost!)";
 	return t;
 }
 
-void Engine::fileThread (void* handle, std::wstring, Depth depth, uint32_t sr)
+void Engine::fileThread (FILE* file, Depth depth, uint32_t sr)
 {
 	WavFile wav;
-	wav.h = (HANDLE)handle;
+	wav.f = file;
 	wav.depth = depth;
 	wav.sr = sr;
 	std::vector<float> buf (8192 * 2);
 	bool ok = wav.header ();
-	ULONGLONG lastHeader = GetTickCount64 ();
+	auto lastHeader = Clock::now ();
 	while (ok)
 	{
 		const bool last = quit.load ();
@@ -338,141 +426,21 @@ void Engine::fileThread (void* handle, std::wstring, Depth depth, uint32_t sr)
 		}
 		if (last)
 			break;
-		if (ok && GetTickCount64 () - lastHeader > 1000) // keeps the file usable if the host crashes
+		if (ok && Clock::now () - lastHeader > std::chrono::seconds (1)) // keeps the file usable if the host crashes
 		{
 			ok = wav.header ();
-			lastHeader = GetTickCount64 ();
+			lastHeader = Clock::now ();
 		}
-		Sleep (5);
+		sleepMs (5);
 	}
 	if (ok && (wav.bytes & 1))
 		ok = wav.put ("\0", 1);
 	if (ok)
 		ok = wav.header ();
-	CloseHandle (wav.h);
+	if (fclose (wav.f) != 0)
+		ok = false;
 	if (!ok)
-		fail (L"Write error (disk full?)");
-}
-
-void Engine::deviceThread (std::wstring id, int bufferMs, uint32_t sr)
-{
-	const HRESULT co = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
-	HANDLE ev = CreateEventW (nullptr, FALSE, FALSE, nullptr);
-	{
-		Com<IMMDeviceEnumerator> en;
-		Com<IMMDevice> dev;
-		Com<IAudioClient> ac;
-		Com<IAudioRenderClient> rc;
-		UINT32 size = 0;
-		WAVEFORMATEX f {};
-		f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-		f.nChannels = 2;
-		f.nSamplesPerSec = sr;
-		f.wBitsPerSample = 32;
-		f.nBlockAlign = 8;
-		f.nAvgBytesPerSec = sr * 8;
-		HRESULT hr = CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof (IMMDeviceEnumerator), (void**)&en);
-		if (SUCCEEDED (hr))
-			hr = id.empty () ? en->GetDefaultAudioEndpoint (eRender, eConsole, &dev) : en->GetDevice (id.c_str (), &dev);
-		if (SUCCEEDED (hr))
-			hr = dev->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac);
-		if (SUCCEEDED (hr)) // Windows converts to the device's own sample rate and format
-			hr = ac->Initialize (AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 300000, 0, &f, nullptr);
-		if (SUCCEEDED (hr)) hr = ac->SetEventHandle (ev);
-		if (SUCCEEDED (hr)) hr = ac->GetBufferSize (&size);
-		if (SUCCEEDED (hr)) hr = ac->GetService (__uuidof (IAudioRenderClient), (void**)&rc);
-		if (SUCCEEDED (hr)) hr = ac->Start ();
-		if (FAILED (hr))
-			fail (L"Cannot open the output device");
-
-		// The host and the device run on different clocks. The queue level steers a tiny
-		// speed correction (at most 0.5 %), so the delay stays constant without clicks.
-		const double target = (std::max) (1.0, bufferMs * sr / 1000.0);
-		double level = target, phase = 0;
-		float h[4][2] = {};
-		bool waiting = true;
-		std::vector<float> in;
-		size_t inPos = 0, inLen = 0;
-		in.resize (512 * 2);
-
-		while (SUCCEEDED (hr) && !quit)
-		{
-			if (WaitForSingleObject (ev, 200) != WAIT_OBJECT_0)
-			{
-				UINT32 pad;
-				hr = ac->GetCurrentPadding (&pad); // notices an unplugged device
-				continue;
-			}
-			UINT32 pad = 0;
-			if (FAILED (hr = ac->GetCurrentPadding (&pad))) break;
-			const UINT32 n = size - pad;
-			if (n == 0) continue;
-			BYTE* p = nullptr;
-			if (FAILED (hr = rc->GetBuffer (n, &p))) break;
-			float* o = (float*)p;
-
-			const size_t avail = fifo.available () + (inLen - inPos);
-			if (avail > (size_t)(target * 4) + sr / 2)
-				fifo.skipTo ((size_t)target);
-			level += 0.02 * ((double)avail - level);
-			const double adj = (std::min) ((std::max) ((level - target) / target * 0.01, -0.005), 0.005);
-			if (waiting && avail >= (size_t)target)
-			{
-				waiting = false;
-				level = target;
-			}
-			UINT32 i = 0;
-			if (!waiting)
-			{
-				for (; i < n; ++i)
-				{
-					phase += 1.0 + adj;
-					while (phase >= 1.0)
-					{
-						if (inPos == inLen)
-						{
-							inLen = fifo.pop (in.data (), 512);
-							inPos = 0;
-							if (inLen == 0) { waiting = true; break; }
-						}
-						memmove (h[0], h[1], sizeof (float) * 6);
-						h[3][0] = in[2 * inPos];
-						h[3][1] = in[2 * inPos + 1];
-						++inPos;
-						phase -= 1.0;
-					}
-					if (waiting) break;
-					const float t = (float)phase;
-					for (int c = 0; c < 2; ++c) // 4-point Hermite
-					{
-						const float a = h[0][c], b = h[1][c], d = h[2][c], e = h[3][c];
-						const float c1 = 0.5f * (d - a);
-						const float c2 = a - 2.5f * b + 2.f * d - 0.5f * e;
-						const float c3 = 0.5f * (e - a) + 1.5f * (b - d);
-						o[2 * i + c] = ((c3 * t + c2) * t + c1) * t + b;
-					}
-				}
-				done += i;
-			}
-			for (; i < n; ++i)
-				o[2 * i] = o[2 * i + 1] = 0.f;
-			if (waiting)
-				phase = 0;
-			hr = rc->ReleaseBuffer (n, 0);
-		}
-		if (ac.p)
-			ac->Stop ();
-		if (FAILED (hr) && !quit)
-		{
-			std::lock_guard<std::mutex> g (lock);
-			if (error.empty ())
-				error = L"The output device stopped responding";
-			running = false;
-		}
-	}
-	CloseHandle (ev);
-	if (SUCCEEDED (co))
-		CoUninitialize ();
+		fail ("Write error (disk full?)");
 }
 
 } // namespace channeltap

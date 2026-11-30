@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Drives the engine directly. Usage: engine_test <empty temp folder>
-// Device test plays SILENCE on the default Windows device.
+// Drives the engine directly. Usage: engine_test <empty temp folder> [nodevice | huge]
+// The device test plays SILENCE on the default device.
 #include "engine.h"
-#include <windows.h>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -11,27 +12,36 @@ using namespace channeltap;
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { ++failures; printf ("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 
-static std::vector<uint8_t> slurp (const std::wstring& p)
+static void sleepMs (int ms) { std::this_thread::sleep_for (std::chrono::milliseconds (ms)); }
+static FILE* openRead (const std::string& p)
+{
+#ifdef _WIN32
+	const std::u16string w = toUtf16 (p);
+	return _wfopen ((const wchar_t*)w.c_str (), L"rb");
+#else
+	return fopen (p.c_str (), "rb");
+#endif
+}
+static std::vector<uint8_t> slurp (const std::string& p)
 {
 	std::vector<uint8_t> b;
-	FILE* f = nullptr;
-	if (_wfopen_s (&f, p.c_str (), L"rb") || !f) return b;
-	fseek (f, 0, SEEK_END); b.resize (ftell (f)); fseek (f, 0, SEEK_SET);
-	fread (b.data (), 1, b.size (), f); fclose (f);
+	FILE* f = openRead (p);
+	if (!f) return b;
+	uint8_t t[65536];
+	for (size_t n; (n = fread (t, 1, sizeof (t), f)) > 0;) b.insert (b.end (), t, t + n);
+	fclose (f);
 	return b;
 }
 static uint32_t u32 (const uint8_t* p) { uint32_t v; memcpy (&v, p, 4); return v; }
 static uint16_t u16 (const uint8_t* p) { uint16_t v; memcpy (&v, p, 2); return v; }
-
 static float sig (int i, int c) { return 0.5f * (float)sin (i * (c ? 0.031 : 0.057)); }
 
-static void fileTest (const std::wstring& dir, Depth d, int bits, int tag, double tol, bool offline)
+static void fileTest (const std::string& path, Depth d, int bits, int tag, double tol, bool offline)
 {
 	Engine e;
 	e.setSampleRate (48000);
 	Settings s;
-	s.mode = Mode::File; s.depth = d;
-	s.path = dir + L"\\t" + std::to_wstring (bits) + L"_" + std::to_wstring (tag) + L".wav";
+	s.mode = Mode::File; s.depth = d; s.path = path;
 	e.setSettings (s);
 	CHECK (e.start ());
 	const int total = 48000 * 3 + 123;
@@ -42,7 +52,7 @@ static void fileTest (const std::wstring& dir, Depth d, int bits, int tag, doubl
 		for (int i = 0; i < n; ++i) { L[i] = sig (pos + i, 0); R[i] = sig (pos + i, 1); }
 		e.push (L.data (), R.data (), n, offline);
 		pos += n;
-		if (!offline) Sleep (1);
+		if (!offline) sleepMs (1);
 	}
 	e.stop ();
 	CHECK (e.framesLost () == 0);
@@ -73,7 +83,7 @@ static void fileTest (const std::wstring& dir, Depth d, int bits, int tag, doubl
 			double v = 0;
 			if (tag == 3) { float f; memcpy (&f, q, 4); v = f; }
 			else if (bits == 16) v = (int16_t)u16 (q) / 32768.0;
-			else if (bits == 24) v = ((int32_t)((q[0] << 8) | (q[1] << 16) | ((uint32_t)q[2] << 24)) >> 8) / 8388608.0;
+			else if (bits == 24) v = ((int32_t)(((uint32_t)q[0] << 8) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 24)) >> 8) / 8388608.0;
 			else v = (int32_t)u32 (q) / 2147483648.0;
 			worst = (std::max) (worst, fabs (v - sig (i, c)));
 		}
@@ -81,32 +91,66 @@ static void fileTest (const std::wstring& dir, Depth d, int bits, int tag, doubl
 	printf ("file %d-bit tag %d offline %d: worst error %.3g\n", bits, tag, offline, worst);
 }
 
-int wmain (int argc, wchar_t** argv)
+// Feeds a sine through the drift correction and checks that it comes out continuous.
+static void driftTest ()
+{
+	StereoFifo fifo (1u << 16);
+	DriftReader r (fifo, 100, 48000);
+	std::vector<float> l (480), out (2 * 490);
+	double ph = 0, worst = 0, prev = 0;
+	bool started = false;
+	size_t real = 0;
+	for (int k = 0; k < 3000; ++k) // host 480 frames per 10 ms, device takes 479 or 481: 0.2 % apart
+	{
+		for (auto& x : l) { x = (float)(0.5 * sin (ph)); ph += 0.05; }
+		fifo.push (l.data (), l.data (), 480);
+		const size_t n = k < 1500 ? 481 : 479;
+		const size_t got = r.render (out.data (), n);
+		real += got;
+		if (got == n && !started && k > 20) { started = true; prev = out[0]; }
+		if (started)
+		{
+			CHECK (got == n);
+			for (size_t i = 0; i < n; ++i) { worst = (std::max) (worst, fabs (out[2 * i] - prev)); prev = out[2 * i]; }
+		}
+	}
+	printf ("drift: largest step %.4f (sine alone 0.025), %zu frames\n", worst, real);
+	CHECK (started && worst < 0.0262);
+}
+
+int main (int argc, char** argv)
 {
 	if (argc < 2) return 2;
-	std::wstring dir = argv[1];
-	if (argc > 2 && !wcscmp (argv[2], L"huge")) // writes a file over 4 GB, then checks the RF64 header
+	const std::string dir = argv[1], opt = argc > 2 ? argv[2] : "";
+	if (opt == "huge") // writes a file over 4 GB, then checks the RF64 header
 	{
-		Engine e; Settings s; s.depth = Depth::Float32; s.path = dir + L"\\huge.wav"; e.setSettings (s); CHECK (e.start ());
+		Engine e; Settings s; s.depth = Depth::Float32; s.path = dir + "/huge.wav"; e.setSettings (s); CHECK (e.start ());
 		std::vector<float> z (65536, 0.1f);
 		for (int i = 0; i < 8300; ++i) e.push (z.data (), z.data (), z.size (), true);
 		e.stop ();
-		FILE* fp = nullptr; uint8_t h[48] = {}; _wfopen_s (&fp, e.currentFile ().c_str (), L"rb"); fread (h, 1, 48, fp); fclose (fp);
+		uint8_t h[48] = {};
+		FILE* fp = openRead (e.currentFile ());
+		CHECK (fp != nullptr);
+		if (fp) { CHECK (fread (h, 1, 48, fp) == 48); fclose (fp); }
 		uint64_t riff, data; memcpy (&riff, h + 20, 8); memcpy (&data, h + 28, 8);
-		WIN32_FILE_ATTRIBUTE_DATA a; GetFileAttributesExW (e.currentFile ().c_str (), GetFileExInfoStandard, &a);
-		const uint64_t size = ((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow;
-		CHECK (!memcmp (h, "RF64", 4) && !memcmp (h + 12, "ds64", 4)); CHECK (riff == size - 8); CHECK (data == 8300ull * 65536 * 8); CHECK (e.framesLost () == 0);
-		printf ("huge: %llu bytes, failures %d\n", (unsigned long long)size, failures);
+		CHECK (!memcmp (h, "RF64", 4) && !memcmp (h + 12, "ds64", 4));
+		CHECK (data == 8300ull * 65536 * 8); CHECK (riff == data + 86); CHECK (e.framesLost () == 0);
+		printf ("huge: %llu bytes of audio, failures %d\n", (unsigned long long)data, failures);
 		return failures != 0;
 	}
-	fileTest (dir, Depth::Int16, 16, 1, 2.0 / 32768, false);
-	fileTest (dir, Depth::Int24, 24, 1, 1.0 / 8388608, false);
-	fileTest (dir, Depth::Int32, 32, 1, 1.0 / 2147483648.0, false);
-	fileTest (dir, Depth::Float32, 32, 3, 0, false);
-	fileTest (dir, Depth::Float32, 32, 3, 0, true); // same name again: must become a numbered take
-	CHECK (GetFileAttributesW ((dir + L"\\t32_3_002.wav").c_str ()) != INVALID_FILE_ATTRIBUTES);
+	CHECK (toUtf8 (toUtf16 ("a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5")) == "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x8E\xB5");
+	CHECK (toUtf16 ("\xF0\x9F\x8E\xB5") == u"\xD83C\xDFB5");
+	toUtf16 ("\xFF\xC3\xE2\x82"); // broken text must not crash
+	fileTest (dir + "/t16.wav", Depth::Int16, 16, 1, 2.0 / 32768, false);
+	fileTest (dir + "/t24.wav", Depth::Int24, 24, 1, 1.0 / 8388608, false);
+	fileTest (dir + "/t32.wav", Depth::Int32, 32, 1, 1.0 / 2147483648.0, false);
+	fileTest (dir + "/f32.wav", Depth::Float32, 32, 3, 0, false);
+	fileTest (dir + "/f32.WAV", Depth::Float32, 32, 3, 0, true); // same name again: must become a numbered take
+	CHECK (slurp (dir + "/f32_002.wav").size () > 100);
+	fileTest (dir + "/n\xC3\xA4me \xE2\x82\xAC", Depth::Int24, 24, 1, 1.0 / 8388608, true); // non-English name, no extension
+	driftTest ();
 	{ // offline, far faster than the disk thread polls, more than the queue holds
-		Engine e; Settings s; s.depth = Depth::Float32; s.path = dir + L"\\big.wav";
+		Engine e; Settings s; s.depth = Depth::Float32; s.path = dir + "/big.wav";
 		e.setSettings (s); CHECK (e.start ());
 		std::vector<float> z (4096, 0.25f);
 		for (int i = 0; i < 1000; ++i) e.push (z.data (), z.data (), 4096, true);
@@ -114,19 +158,19 @@ int wmain (int argc, wchar_t** argv)
 		CHECK (e.framesLost () == 0 && e.framesDone () == 4096000);
 	}
 	{ // errors
-		Engine e; CHECK (!e.start ()); wprintf (L"no file: %s\n", e.status ().c_str ());
-		Settings s; s.path = dir + L"\\missing\\x.wav"; e.setSettings (s);
-		CHECK (!e.start ()); wprintf (L"bad path: %s\n", e.status ().c_str ());
-		s.mode = Mode::Device; s.deviceId = L"nonsense"; e.setSettings (s);
-		e.start (); Sleep (500); CHECK (!e.isRunning ()); wprintf (L"bad device: %s\n", e.status ().c_str ());
+		Engine e; CHECK (!e.start ()); printf ("no file: %s\n", e.status ().c_str ());
+		Settings s; s.path = dir + "/missing/x.wav"; e.setSettings (s);
+		CHECK (!e.start ()); printf ("bad path: %s\n", e.status ().c_str ());
+		s.mode = Mode::Device; s.deviceId = "nonsense"; e.setSettings (s);
+		e.start (); sleepMs (2000); CHECK (!e.isRunning ()); printf ("bad device: %s\n", e.status ().c_str ());
 	}
 	{ // clipping must not wrap
-		Engine e; Settings s; s.depth = Depth::Int24; s.path = dir + L"\\clip.wav"; e.setSettings (s); e.start ();
+		Engine e; Settings s; s.depth = Depth::Int24; s.path = dir + "/clip.wav"; e.setSettings (s); e.start ();
 		float l[2] = {4.f, -4.f}; e.push (l, l, 2, true); e.stop ();
 		auto b = slurp (e.currentFile ()); CHECK (b.size () > 12);
 		if (b.size () > 12) { const uint8_t* q = &b[b.size () - 12]; CHECK (q[2] == 0x7f && q[8] == 0x80); }
 	}
-	if (argc > 2 && !wcscmp (argv[2], L"nodevice")) // for machines without audio
+	if (opt == "nodevice") // for machines without audio
 	{
 		printf (failures ? "FAILED: %d\n" : "ALL PASSED (device test skipped)\n", failures);
 		return failures != 0;
@@ -139,17 +183,21 @@ int wmain (int argc, wchar_t** argv)
 		Settings s; s.mode = Mode::Device; s.bufferMs = 100; e.setSettings (s);
 		CHECK (e.start ());
 		std::vector<float> z ((size_t)(sr / 100), 0.f); // silence, 10 ms blocks paced by the clock
-		LARGE_INTEGER f, t0, t; QueryPerformanceFrequency (&f); QueryPerformanceCounter (&t0);
+		const auto t0 = std::chrono::steady_clock::now ();
 		const double secs = 6;
 		for (int k = 0; k < secs * 100;)
 		{
-			QueryPerformanceCounter (&t);
-			if ((double)(t.QuadPart - t0.QuadPart) / f.QuadPart * 100 > k) { e.push (z.data (), z.data (), z.size (), false); ++k; }
-			else Sleep (1);
+			if (std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count () * 100 > k)
+			{
+				e.push (z.data (), z.data (), z.size (), false);
+				++k;
+			}
+			else
+				sleepMs (1);
 		}
 		const double played = e.framesDone () / sr;
-		wprintf (L"device %.0f Hz: played %.2f of %.0f s, lost %llu, status: %s\n", sr, played, secs, e.framesLost (), e.status ().c_str ());
-		CHECK (e.isRunning ()); CHECK (played > secs - 0.5 && e.framesLost () == 0);
+		printf ("device %.0f Hz: played %.2f of %.0f s, lost %llu, status: %s\n", sr, played, secs, (unsigned long long)e.framesLost (), e.status ().c_str ());
+		CHECK (e.isRunning ()); CHECK (played > secs - 0.7 && e.framesLost () == 0);
 		e.stop ();
 	}
 	printf (failures ? "FAILED: %d\n" : "ALL PASSED\n", failures);

@@ -1,69 +1,150 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ChannelTap - VST3 wrapper and editor window.
-#include "engine.h"
-
 #include "public.sdk/source/vst/vstsinglecomponenteffect.h"
-#include "public.sdk/source/common/pluginview.h"
+#include "public.sdk/source/vst/vstguieditor.h"
 #include "public.sdk/source/main/pluginfactory.h"
-#include "public.sdk/source/main/moduleinit.h"
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
-#include "pluginterfaces/vst/ivstaudioprocessor.h"
-#include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "vstgui/lib/cfileselector.h"
+#include "vstgui/lib/cgradient.h"
+#include "vstgui/lib/controls/cbuttons.h"
+#include "vstgui/lib/controls/coptionmenu.h"
+#include "vstgui/lib/controls/ctextlabel.h"
 
-#include <windows.h>
-#include <commctrl.h>
-#include <commdlg.h>
+#include "engine.h"
+
 #include <cstring>
+
+#if SMTG_OS_LINUX
+#include "base/source/fobject.h"
+#include "vstgui/lib/platform/linux/irunloop.h"
+#include "vstgui/lib/platform/platform_x11.h"
+#endif
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 namespace ct = channeltap;
+namespace ui = VSTGUI;
 
-
+// Same ID as version 1.0.0, so existing projects find the plugin. Do not change.
 static const FUID kUID (0x6B0E57D1, 0x4A2C4F0B, 0x9C1B2E77, 0x53D8A41F);
+
+#if SMTG_OS_LINUX
+//---------------------------------------------------------------- VSTGUI's event loop, run by the host
+class RunLoop : public VSTGUI::IRunLoop, public VSTGUI::AtomicReferenceCounted
+{
+	template <class HostIface, class GuiIface>
+	struct Handler : HostIface, FObject
+	{
+		GuiIface* gui = nullptr;
+		DELEGATE_REFCOUNT (FObject)
+		tresult PLUGIN_API queryInterface (const TUID iid, void** obj) override
+		{
+			if (FUnknownPrivate::iidEqual (iid, HostIface::iid))
+			{
+				addRef ();
+				*obj = static_cast<HostIface*> (this);
+				return kResultOk;
+			}
+			return FObject::queryInterface (iid, obj);
+		}
+	};
+	struct Event : Handler<Linux::IEventHandler, VSTGUI::IEventHandler>
+	{
+		void PLUGIN_API onFDIsSet (Linux::FileDescriptor) override { if (gui) gui->onEvent (); }
+	};
+	struct Timer : Handler<Linux::ITimerHandler, VSTGUI::ITimerHandler>
+	{
+		void PLUGIN_API onTimer () override { if (gui) gui->onTimer (); }
+	};
+
+public:
+	explicit RunLoop (FUnknown* host) : loop (host) {}
+	bool registerEventHandler (int fd, VSTGUI::IEventHandler* g) override
+	{
+		auto h = owned (new Event);
+		h->gui = g;
+		if (!loop || loop->registerEventHandler (h, fd) != kResultTrue)
+			return false;
+		events.push_back (h);
+		return true;
+	}
+	bool unregisterEventHandler (VSTGUI::IEventHandler* g) override
+	{
+		for (size_t i = 0; loop && i < events.size (); ++i)
+			if (events[i]->gui == g)
+			{
+				loop->unregisterEventHandler (events[i]);
+				events.erase (events.begin () + i);
+				return true;
+			}
+		return false;
+	}
+	bool registerTimer (uint64_t ms, VSTGUI::ITimerHandler* g) override
+	{
+		auto h = owned (new Timer);
+		h->gui = g;
+		if (!loop || loop->registerTimer (h, ms) != kResultTrue)
+			return false;
+		timers.push_back (h);
+		return true;
+	}
+	bool unregisterTimer (VSTGUI::ITimerHandler* g) override
+	{
+		for (size_t i = 0; loop && i < timers.size (); ++i)
+			if (timers[i]->gui == g)
+			{
+				loop->unregisterTimer (timers[i]);
+				timers.erase (timers.begin () + i);
+				return true;
+			}
+		return false;
+	}
+
+private:
+	std::vector<IPtr<Event>> events;
+	std::vector<IPtr<Timer>> timers;
+	FUnknownPtr<Linux::IRunLoop> loop;
+};
+#endif
 
 class Plugin;
 
 //---------------------------------------------------------------- editor
-class View : public CPluginView, public IPlugViewContentScaleSupport
+class View : public VSTGUIEditor, public ui::IControlListener, public IPlugViewContentScaleSupport
 {
 public:
 	explicit View (Plugin* p);
-	~View () override;
-	tresult PLUGIN_API isPlatformTypeSupported (FIDString t) override { return strcmp (t, kPlatformTypeHWND) == 0 ? kResultTrue : kResultFalse; }
-	tresult PLUGIN_API attached (void* parent, FIDString type) override;
-	tresult PLUGIN_API removed () override;
-	tresult PLUGIN_API onSize (ViewRect* r) override;
+	bool PLUGIN_API open (void* parent, const ui::PlatformType& type) override;
+	void PLUGIN_API close () override;
+	void valueChanged (ui::CControl* c) override;
+	ui::CMessageResult notify (ui::CBaseObject* sender, const char* message) override;
 	tresult PLUGIN_API setContentScaleFactor (ScaleFactor f) override;
-	OBJ_METHODS (View, CPluginView)
+
+	OBJ_METHODS (View, VSTGUIEditor)
 	DEFINE_INTERFACES
 		DEF_INTERFACE (IPlugViewContentScaleSupport)
-	END_DEFINE_INTERFACES (CPluginView)
-	REFCOUNT_METHODS (CPluginView)
+	END_DEFINE_INTERFACES (VSTGUIEditor)
+	REFCOUNT_METHODS (VSTGUIEditor)
 
 private:
 	enum { W = 470, H = 220 };
-	enum { idMode = 100, idDevice, idBuffer, idDepth, idBrowse, idStart, idPath, idStatus };
-	static LRESULT CALLBACK proc (HWND, UINT, WPARAM, LPARAM);
-	LRESULT handle (HWND, UINT, WPARAM, LPARAM);
-	void build ();
-	void place ();
+	enum { idMode = 100, idDevice, idBuffer, idDepth, idBrowse, idStart };
+	ui::CTextLabel* label (const char* text, double x, double y, double w, double h, double size = 12);
+	ui::COptionMenu* menu (int id, double x, double y, double w);
+	ui::CTextButton* button (int id, const char* text, double x, double y, double w, double h, double size = 12);
 	void load ();
 	void refresh ();
 	void browse ();
-	void change (int id);
-	int px (int v) const { return (int)(v * scale + 0.5f); }
 
-	Plugin* plug;
-	HWND wnd = nullptr;
-	HFONT font = nullptr, bold = nullptr;
-	HBRUSH bg = nullptr;
-	float scale = 1.f;
+	Plugin* plug; // kept alive by the base class, which holds its controller
+	ui::COptionMenu *mode = nullptr, *depth = nullptr, *device = nullptr, *buffer = nullptr;
+	ui::CTextButton *browseBtn = nullptr, *startBtn = nullptr;
+	ui::CTextLabel *path = nullptr, *state = nullptr;
 	std::vector<ct::DeviceInfo> devices;
-	std::wstring shownStatus, shownPath;
-	int shownRun = -1;
-	bool loading = false;
+	std::string shownPath, shownState;
+	int shownKey = -1;
+	double scale = 1;
 };
 
 //---------------------------------------------------------------- processor + controller
@@ -122,12 +203,15 @@ public:
 		return kResultOk;
 	}
 
-	// Settings live in the project file; recording never starts by itself on load.
+	// Settings live in the project file, in the same layout as 1.0.0 (16-bit text) on every system.
+	// Recording never starts by itself on load.
 	tresult PLUGIN_API getState (IBStream* s) override
 	{
+		if (!s)
+			return kInvalidArgument;
 		const ct::Settings c = engine.settings ();
-		const int32 head[4] = {1, (int32)c.mode, (int32)c.depth, (int32)c.bufferMs};
-		if (s->write ((void*)head, sizeof (head)) != kResultOk)
+		int32 head[4] = {1, (int32)c.mode, (int32)c.depth, (int32)c.bufferMs};
+		if (s->write (head, sizeof (head)) != kResultOk)
 			return kResultFalse;
 		writeText (s, c.deviceId);
 		writeText (s, c.path);
@@ -135,9 +219,11 @@ public:
 	}
 	tresult PLUGIN_API setState (IBStream* s) override
 	{
+		if (!s)
+			return kInvalidArgument;
 		int32 head[4] = {};
 		int32 got = 0;
-		if (s->read (head, sizeof (head), &got) != kResultOk || got != sizeof (head) || head[0] != 1)
+		if (s->read (head, sizeof (head), &got) != kResultOk || got != (int32)sizeof (head) || head[0] != 1)
 			return kResultFalse;
 		ct::Settings c;
 		c.mode = head[1] == 1 ? ct::Mode::Device : ct::Mode::File;
@@ -163,204 +249,218 @@ public:
 	}
 
 private:
-	static void writeText (IBStream* s, const std::wstring& t)
+	static void writeText (IBStream* s, const std::string& t)
 	{
-		int32 n = (int32)t.size ();
+		std::u16string u = ct::toUtf16 (t);
+		int32 n = (int32)u.size ();
 		s->write (&n, 4);
 		if (n)
-			s->write ((void*)t.data (), n * 2);
+			s->write (&u[0], n * 2);
 	}
-	static bool readText (IBStream* s, std::wstring& t)
+	static bool readText (IBStream* s, std::string& t)
 	{
 		int32 n = 0, got = 0;
 		if (s->read (&n, 4, &got) != kResultOk || got != 4 || n < 0 || n > 32767)
 			return false;
-		t.resize (n);
-		return n == 0 || (s->read (&t[0], n * 2, &got) == kResultOk && got == n * 2);
+		std::u16string u (n, 0);
+		if (n && (s->read (&u[0], n * 2, &got) != kResultOk || got != n * 2))
+			return false;
+		t = ct::toUtf8 (u);
+		return true;
 	}
 };
 
 //---------------------------------------------------------------- editor code
 static const int kBuffers[] = {30, 60, 100, 200, 400};
+static const ui::CColor kBack (34, 38, 46), kField (52, 58, 70), kEdge (92, 100, 116), kText (222, 226, 232), kTitle (120, 200, 255);
 
-View::~View ()
+View::View (Plugin* p) : VSTGUIEditor (static_cast<EditController*> (p)), plug (p)
 {
-	removed ();
-	plug->release ();
-}
-
-View::View (Plugin* p) : plug (p)
-{
-	plug->addRef ();
 	ViewRect r (0, 0, W, H);
 	setRect (r);
+	setIdleRate (100);
+}
+
+ui::CTextLabel* View::label (const char* text, double x, double y, double w, double h, double size)
+{
+	auto* l = new ui::CTextLabel (ui::CRect (x, y, x + w, y + h), text, nullptr, ui::CParamDisplay::kNoFrame);
+	l->setBackColor (ui::kTransparentCColor);
+	l->setFontColor (kText);
+	l->setHoriAlign (ui::kLeftText);
+	l->setFont (ui::makeOwned<ui::CFontDesc> (ui::kNormalFont->getName (), size));
+	l->setMouseEnabled (false);
+	frame->addView (l);
+	return l;
+}
+
+ui::COptionMenu* View::menu (int id, double x, double y, double w)
+{
+	auto* m = new ui::COptionMenu (ui::CRect (x, y, x + w, y + 24), this, id, nullptr, nullptr, ui::COptionMenu::kCheckStyle | ui::COptionMenu::kPopupStyle);
+	m->setBackColor (kField);
+	m->setFrameColor (kEdge);
+	m->setFontColor (kText);
+	m->setHoriAlign (ui::kLeftText);
+	m->setTextInset (ui::CPoint (8, 0));
+	m->setFont (ui::makeOwned<ui::CFontDesc> (ui::kNormalFont->getName (), 12));
+	frame->addView (m);
+	label ("\xE2\x96\xBE", x + w - 18, y + 2, 14, 20); // drop-down arrow
+	return m;
+}
+
+ui::CTextButton* View::button (int id, const char* text, double x, double y, double w, double h, double size)
+{
+	auto* b = new ui::CTextButton (ui::CRect (x, y, x + w, y + h), this, id, text);
+	b->setFont (ui::makeOwned<ui::CFontDesc> (ui::kNormalFont->getName (), size));
+	b->setTextColor (kText);
+	b->setTextColorHighlighted (kText);
+	b->setFrameColor (kEdge);
+	b->setFrameColorHighlighted (kTitle);
+	b->setRoundRadius (4);
+	b->setGradient (ui::owned (ui::CGradient::create (0, 1, kField, kField)));
+	b->setGradientHighlighted (ui::owned (ui::CGradient::create (0, 1, kEdge, kEdge)));
+	frame->addView (b);
+	return b;
+}
+
+bool PLUGIN_API View::open (void* parent, const ui::PlatformType& type)
+{
+	if (frame)
+		return false;
+	frame = new ui::CFrame (ui::CRect (0, 0, W, H), this);
+	frame->setBackgroundColor (kBack);
+#if SMTG_OS_LINUX
+	ui::X11::FrameConfig x11config;
+	x11config.runLoop = ui::owned (new RunLoop (plugFrame));
+	const bool ok = frame->open (parent, type, &x11config);
+#else
+	const bool ok = frame->open (parent, type);
+#endif
+	if (!ok)
+	{
+		frame->forget ();
+		frame = nullptr;
+		return false;
+	}
+	label ("ChannelTap", 14, 8, 300, 26, 17)->setFontColor (kTitle);
+	label ("Output to", 14, 44, 66, 20);
+	mode = menu (idMode, 84, 42, 130);
+	label ("Bit depth", 240, 44, 66, 20);
+	depth = menu (idDepth, 310, 42, 146);
+	label ("Device", 14, 78, 66, 20);
+	device = menu (idDevice, 84, 76, 240);
+	label ("Buffer", 334, 78, 46, 20);
+	buffer = menu (idBuffer, 380, 76, 76);
+	label ("File", 14, 112, 66, 20);
+	browseBtn = button (idBrowse, "Browse...", 84, 110, 84, 24);
+	path = label ("", 178, 112, 278, 20);
+	path->setTextTruncateMode (ui::CTextLabel::kTruncateHead);
+	state = label ("", 14, 166, 336, 24);
+	startBtn = button (idStart, "Start", 356, 154, 100, 46, 16);
+	load ();
+	shownKey = -1;
+	shownPath = shownState = "\n";
+	refresh ();
+	if (scale != 1)
+		frame->setZoom (scale);
+	return true;
+}
+
+void PLUGIN_API View::close ()
+{
+	mode = depth = device = buffer = nullptr;
+	browseBtn = startBtn = nullptr;
+	path = state = nullptr;
+	if (frame)
+	{
+		frame->forget (); // also destroys the controls
+		frame = nullptr;
+	}
 }
 
 tresult PLUGIN_API View::setContentScaleFactor (ScaleFactor f)
 {
+#if SMTG_OS_MACOS
+	return kResultFalse; // macOS scales by itself
+#else
 	if (f < 0.5f || f > 4.f)
 		return kResultFalse;
 	scale = f;
-	ViewRect r (0, 0, px (W), px (H));
+	ViewRect r (0, 0, (int32)(W * scale + 0.5), (int32)(H * scale + 0.5));
 	setRect (r);
-	if (wnd)
+	if (frame)
 	{
-		place ();
 		if (plugFrame)
 			plugFrame->resizeView (this, &r);
+		frame->setZoom (scale);
 	}
-	return kResultOk;
-}
-
-tresult PLUGIN_API View::attached (void* parent, FIDString type)
-{
-	if (isPlatformTypeSupported (type) != kResultTrue)
-		return kResultFalse;
-	WNDCLASSEXW wc {sizeof (wc)};
-	wc.lpfnWndProc = proc;
-	wc.hInstance = (HINSTANCE)getPlatformModuleHandle ();
-	wc.hCursor = LoadCursor (nullptr, IDC_ARROW);
-	wc.lpszClassName = L"ChannelTapEditor";
-	RegisterClassExW (&wc); // fails harmlessly when already registered
-	bg = CreateSolidBrush (RGB (34, 38, 46));
-	wnd = CreateWindowExW (0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, px (W), px (H),
-	                       (HWND)parent, nullptr, (HINSTANCE)getPlatformModuleHandle (), this);
-	if (!wnd)
-		return kResultFalse;
-	build ();
-	load ();
-	place ();
-	refresh ();
-	SetTimer (wnd, 1, 100, nullptr);
-	return CPluginView::attached (parent, type);
-}
-
-tresult PLUGIN_API View::removed ()
-{
-	if (wnd)
-	{
-		KillTimer (wnd, 1);
-		SetWindowLongPtrW (wnd, GWLP_USERDATA, 0);
-		DestroyWindow (wnd);
-		wnd = nullptr;
-	}
-	if (font) DeleteObject (font);
-	if (bold) DeleteObject (bold);
-	if (bg) DeleteObject (bg);
-	font = bold = nullptr;
-	bg = nullptr;
-	return kResultOk;
-}
-
-tresult PLUGIN_API View::onSize (ViewRect* r)
-{
-	setRect (*r);
-	if (wnd)
-		MoveWindow (wnd, 0, 0, r->getWidth (), r->getHeight (), TRUE);
-	return kResultOk;
-}
-
-void View::build ()
-{
-	auto mk = [&] (const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
-		CreateWindowExW (0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, wnd, (HMENU)(INT_PTR)id, (HINSTANCE)getPlatformModuleHandle (), nullptr);
-	};
-	const DWORD combo = CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP;
-	mk (L"STATIC", L"ChannelTap", 0, 1);
-	mk (L"STATIC", L"Output to", 0, 2);
-	mk (L"STATIC", L"Bit depth", 0, 3);
-	mk (L"STATIC", L"Device", 0, 4);
-	mk (L"STATIC", L"Buffer", 0, 5);
-	mk (L"STATIC", L"File", 0, 6);
-	mk (L"COMBOBOX", L"", combo, idMode);
-	mk (L"COMBOBOX", L"", combo, idDepth);
-	mk (L"COMBOBOX", L"", combo, idDevice);
-	mk (L"COMBOBOX", L"", combo, idBuffer);
-	mk (L"BUTTON", L"Browse...", WS_TABSTOP, idBrowse);
-	mk (L"STATIC", L"", SS_PATHELLIPSIS | SS_NOPREFIX, idPath);
-	mk (L"STATIC", L"", SS_NOPREFIX, idStatus);
-	mk (L"BUTTON", L"Start", BS_OWNERDRAW | WS_TABSTOP, idStart);
-}
-
-void View::place ()
-{
-	if (font) DeleteObject (font);
-	if (bold) DeleteObject (bold);
-	font = CreateFontW (-px (13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-	bold = CreateFontW (-px (17), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-	auto put = [&] (int id, int x, int y, int w, int h, bool b = false) {
-		HWND c = GetDlgItem (wnd, id);
-		SendMessageW (c, WM_SETFONT, (WPARAM)(b ? bold : font), TRUE);
-		MoveWindow (c, px (x), px (y), px (w), px (h), TRUE);
-	};
-	MoveWindow (wnd, 0, 0, px (W), px (H), TRUE);
-	put (1, 14, 8, 300, 24, true);
-	put (2, 14, 45, 66, 18);   put (idMode, 84, 41, 130, 200);
-	put (3, 240, 45, 66, 18);  put (idDepth, 310, 41, 146, 200);
-	put (4, 14, 79, 66, 18);   put (idDevice, 84, 75, 240, 260);
-	put (5, 334, 79, 44, 18);  put (idBuffer, 380, 75, 76, 200);
-	put (6, 14, 113, 66, 18);  put (idBrowse, 84, 109, 84, 26);
-	put (idPath, 178, 114, 278, 18);
-	put (idStatus, 14, 160, 330, 46);
-	put (idStart, 356, 154, 100, 46, true);
-	InvalidateRect (wnd, nullptr, TRUE);
+	return kResultTrue;
+#endif
 }
 
 void View::load ()
 {
-	loading = true;
 	const ct::Settings s = plug->engine.settings ();
-	auto add = [&] (int id, const wchar_t* t) { SendDlgItemMessageW (wnd, id, CB_ADDSTRING, 0, (LPARAM)t); };
-	auto sel = [&] (int id, int i) { SendDlgItemMessageW (wnd, id, CB_SETCURSEL, i, 0); };
-	for (int id : {(int)idMode, (int)idDepth, (int)idDevice, (int)idBuffer})
-		SendDlgItemMessageW (wnd, id, CB_RESETCONTENT, 0, 0);
-	add (idMode, L"WAV file");
-	add (idMode, L"Windows device");
-	sel (idMode, (int)s.mode);
-	for (auto t : {L"16-bit (dithered)", L"24-bit", L"32-bit integer", L"32-bit float"})
-		add (idDepth, t);
-	sel (idDepth, (int)s.depth);
+	mode->removeAllEntry ();
+	mode->addEntry ("WAV file");
+	mode->addEntry ("Audio device");
+	mode->setCurrent ((int32)s.mode);
+	depth->removeAllEntry ();
+	for (auto t : {"16-bit (dithered)", "24-bit", "32-bit integer", "32-bit float"})
+		depth->addEntry (t);
+	depth->setCurrent ((int32)s.depth);
 	devices = ct::listDevices ();
-	add (idDevice, L"Windows default device");
+	device->removeAllEntry ();
+	device->addEntry ("System default device");
 	int pick = 0;
 	for (size_t i = 0; i < devices.size (); ++i)
 	{
-		add (idDevice, devices[i].name.c_str ());
+		device->addEntry (devices[i].name.c_str ());
 		if (devices[i].id == s.deviceId)
 			pick = (int)i + 1;
 	}
-	if (!s.deviceId.empty () && pick == 0) // keep a saved device that is unplugged right now
+	if (!s.deviceId.empty () && pick == 0) // keep a saved device that is not connected right now
 	{
-		devices.push_back ({s.deviceId, L"(saved device, not connected)"});
-		add (idDevice, devices.back ().name.c_str ());
+		devices.push_back ({s.deviceId, "(saved device, not connected)"});
+		device->addEntry (devices.back ().name.c_str ());
 		pick = (int)devices.size ();
 	}
-	sel (idDevice, pick);
+	device->setCurrent (pick);
+	buffer->removeAllEntry ();
 	int buf = 2;
 	for (int i = 0; i < 5; ++i)
 	{
-		wchar_t t[16];
-		swprintf_s (t, L"%d ms", kBuffers[i]);
-		add (idBuffer, t);
+		buffer->addEntry ((std::to_string (kBuffers[i]) + " ms").c_str ());
 		if (kBuffers[i] == s.bufferMs)
 			buf = i;
 	}
-	sel (idBuffer, buf);
-	loading = false;
+	buffer->setCurrent (buf);
 }
 
-void View::change (int id)
+void View::valueChanged (ui::CControl* c)
 {
-	if (loading)
+	const int id = c->getTag ();
+	if (id == idBrowse || id == idStart)
+	{
+		if (c->getValue () < 0.5f) // a button reports press and release
+			return;
+		if (id == idBrowse)
+			browse ();
+		else if (plug->engine.isRunning ())
+			plug->engine.stop ();
+		else
+			plug->engine.start ();
+		refresh ();
 		return;
-	const int i = (int)SendDlgItemMessageW (wnd, id, CB_GETCURSEL, 0, 0);
+	}
+	auto* m = dynamic_cast<ui::COptionMenu*> (c);
+	const int i = m ? m->getCurrentIndex () : -1;
 	if (i < 0)
 		return;
 	ct::Settings s = plug->engine.settings ();
 	if (id == idMode) s.mode = (ct::Mode)i;
 	if (id == idDepth) s.depth = (ct::Depth)i;
-	if (id == idDevice) s.deviceId = i == 0 ? L"" : devices[i - 1].id;
-	if (id == idBuffer) s.bufferMs = kBuffers[i];
+	if (id == idDevice) s.deviceId = (i == 0 || i > (int)devices.size ()) ? "" : devices[i - 1].id;
+	if (id == idBuffer && i < 5) s.bufferMs = kBuffers[i];
 	plug->engine.setSettings (s);
 	plug->markDirty ();
 	refresh ();
@@ -368,120 +468,71 @@ void View::change (int id)
 
 void View::browse ()
 {
-	ct::Settings s = plug->engine.settings ();
-	wchar_t name[4096] = L"";
-	wcsncpy_s (name, s.path.c_str (), _TRUNCATE);
-	OPENFILENAMEW o {sizeof (o)};
-	o.hwndOwner = wnd;
-	o.lpstrFilter = L"WAV files (*.wav)\0*.wav\0";
-	o.lpstrFile = name;
-	o.nMaxFile = 4096;
-	o.lpstrDefExt = L"wav";
-	o.lpstrTitle = L"Record to (existing files are kept; takes are numbered)";
-	o.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-	if (!GetSaveFileNameW (&o) || !wnd)
+	auto* sel = ui::CNewFileSelector::create (frame, ui::CNewFileSelector::kSelectSaveFile);
+	if (!sel)
 		return;
-	s = plug->engine.settings ();
-	s.path = name;
-	plug->engine.setSettings (s);
-	plug->markDirty ();
-	refresh ();
+	sel->setTitle ("Record to (existing files are kept; takes are numbered)");
+	sel->setDefaultExtension (ui::CFileExtension ("WAV file", "wav", "audio/wav", 0, "com.microsoft.waveform-audio"));
+	sel->setDefaultSaveName ("Recording.wav");
+	IPtr<View> self (this); // the window may be closed while the dialog is open
+	sel->run ([self] (ui::CNewFileSelector* done) {
+		if (done->getNumSelectedFiles () < 1 || !done->getSelectedFile (0))
+			return;
+		ct::Settings s = self->plug->engine.settings ();
+		s.path = done->getSelectedFile (0);
+		self->plug->engine.setSettings (s);
+		self->plug->markDirty ();
+		self->refresh ();
+	});
+	sel->forget ();
 }
 
 void View::refresh ()
 {
-	if (!wnd)
+	if (!frame || !state)
 		return;
 	ct::Engine& e = plug->engine;
 	const ct::Settings s = e.settings ();
 	const bool run = e.isRunning ();
 	const bool file = s.mode == ct::Mode::File;
-	std::wstring path = e.currentFile ();
-	if (path.empty () || !run)
-		path = s.path.empty () ? L"No file chosen" : s.path;
-	if (path != shownPath)
-		SetDlgItemTextW (wnd, idPath, (shownPath = path).c_str ());
-	std::wstring st = e.status ();
-	if (st != shownStatus)
-		SetDlgItemTextW (wnd, idStatus, (shownStatus = st).c_str ());
+	std::string p = e.currentFile ();
+	if (p.empty () || !run)
+		p = s.path.empty () ? "No file chosen" : s.path;
+	if (p != shownPath)
+		path->setText ((shownPath = p).c_str ());
+	const std::string st = e.status ();
+	if (st != shownState)
+		state->setText ((shownState = st).c_str ());
 	const int key = (run ? 1 : 0) + (file ? 2 : 0);
-	if (key != shownRun)
+	if (key != shownKey)
 	{
-		shownRun = key;
-		auto en = [&] (int id, bool on) { EnableWindow (GetDlgItem (wnd, id), on); };
-		en (idMode, !run);
-		en (idDepth, !run && file);
-		en (idBrowse, !run && file);
-		en (idDevice, !run && !file);
-		en (idBuffer, !run && !file);
-		InvalidateRect (GetDlgItem (wnd, idStart), nullptr, TRUE);
+		shownKey = key;
+		auto en = [] (ui::CView* v, bool on) {
+			v->setMouseEnabled (on);
+			v->setAlphaValue (on ? 1.f : 0.4f);
+		};
+		en (mode, !run);
+		en (depth, !run && file);
+		en (browseBtn, !run && file);
+		en (device, !run && !file);
+		en (buffer, !run && !file);
+		const ui::CColor c = run ? ui::CColor (190, 60, 60) : ui::CColor (50, 130, 90);
+		startBtn->setTitle (run ? "Stop" : "Start");
+		startBtn->setGradient (ui::owned (ui::CGradient::create (0, 1, c, c)));
+		startBtn->setGradientHighlighted (ui::owned (ui::CGradient::create (0, 1, c, c)));
+		startBtn->invalid ();
 	}
 }
 
-LRESULT CALLBACK View::proc (HWND h, UINT m, WPARAM w, LPARAM l)
+ui::CMessageResult View::notify (ui::CBaseObject* sender, const char* message)
 {
-	if (m == WM_NCCREATE)
-		SetWindowLongPtrW (h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)l)->lpCreateParams);
-	auto* v = (View*)GetWindowLongPtrW (h, GWLP_USERDATA);
-	return v ? v->handle (h, m, w, l) : DefWindowProcW (h, m, w, l);
-}
-
-LRESULT View::handle (HWND h, UINT m, WPARAM w, LPARAM l)
-{
-	switch (m)
-	{
-		case WM_TIMER: refresh (); return 0;
-		case WM_ERASEBKGND:
-		{
-			RECT r;
-			GetClientRect (h, &r);
-			FillRect ((HDC)w, &r, bg);
-			return 1;
-		}
-		case WM_CTLCOLORSTATIC:
-			SetTextColor ((HDC)w, GetDlgCtrlID ((HWND)l) == 1 ? RGB (120, 200, 255) : RGB (222, 226, 232));
-			SetBkMode ((HDC)w, OPAQUE);
-			SetBkColor ((HDC)w, RGB (34, 38, 46));
-			return (LRESULT)bg;
-		case WM_DRAWITEM:
-		{
-			auto* d = (DRAWITEMSTRUCT*)l;
-			const bool run = plug->engine.isRunning ();
-			HBRUSH b = CreateSolidBrush (run ? RGB (190, 60, 60) : RGB (50, 130, 90));
-			FillRect (d->hDC, &d->rcItem, b);
-			DeleteObject (b);
-			SetBkMode (d->hDC, TRANSPARENT);
-			SetTextColor (d->hDC, RGB (255, 255, 255));
-			HGDIOBJ old = SelectObject (d->hDC, bold);
-			DrawTextW (d->hDC, run ? L"Stop" : L"Start", -1, &d->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-			SelectObject (d->hDC, old);
-			if (d->itemState & ODS_FOCUS)
-				DrawFocusRect (d->hDC, &d->rcItem);
-			return TRUE;
-		}
-		case WM_COMMAND:
-		{
-			const int id = LOWORD (w);
-			if (HIWORD (w) == CBN_SELCHANGE && l)
-				change (id);
-			else if (HIWORD (w) == BN_CLICKED && l && id == idBrowse)
-				browse ();
-			else if (HIWORD (w) == BN_CLICKED && l && id == idStart)
-			{
-				if (plug->engine.isRunning ())
-					plug->engine.stop ();
-				else
-					plug->engine.start ();
-				refresh ();
-			}
-			return 0;
-		}
-	}
-	return DefWindowProcW (h, m, w, l);
+	if (message == ui::CVSTGUITimer::kMsgTimer)
+		refresh ();
+	return VSTGUIEditor::notify (sender, message);
 }
 
 //---------------------------------------------------------------- factory
-BEGIN_FACTORY_DEF ("ChannelTap", "", "")
+BEGIN_FACTORY_DEF ("ChannelTap", "https://github.com/AceBlaze117/ChannelTap", "")
 	DEF_CLASS2 (INLINE_UID_FROM_FUID (kUID), PClassInfo::kManyInstances, kVstAudioEffectClass, "ChannelTap",
-	            0, PlugType::kFxTools, "1.0.0", kVstVersionString, Plugin::create)
+	            0, PlugType::kFxTools, CHANNELTAP_VERSION, kVstVersionString, Plugin::create)
 END_FACTORY

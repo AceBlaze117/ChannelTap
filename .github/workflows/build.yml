@@ -2,33 +2,38 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, cross-platform]
     tags: ["v*"]
   pull_request:
 
 permissions:
   contents: read
 
+env:
+  PLUGINVAL: https://github.com/Tracktion/pluginval/releases/download/v1.0.4
+
 jobs:
-  build:
+  windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-
       - name: Configure
         run: cmake -S . -B b -G "Visual Studio 17 2022" -A x64
-
       - name: Build
         run: cmake --build b --config Release --target ChannelTap engine_test validator -- /m /v:m
-
       - name: VST3 validator
         run: b\bin\Release\validator.exe b\VST3\Release\ChannelTap.vst3
-
-      - name: Engine tests (runners have no audio device)
+      - name: Engine tests (no audio device here)
         run: |
           mkdir t
           b\bin\Release\engine_test.exe t nodevice
-
+      - name: pluginval
+        run: |
+          Invoke-WebRequest "$env:PLUGINVAL/pluginval_Windows.zip" -OutFile pv.zip
+          Expand-Archive pv.zip pv
+          $p = Start-Process pv\pluginval.exe -ArgumentList "--strictness-level 10 --validate-in-process --verbose --validate $pwd\b\VST3\Release\ChannelTap.vst3" -Wait -PassThru -NoNewWindow -RedirectStandardOutput pv.txt
+          Get-Content pv.txt
+          exit $p.ExitCode
       - name: Package
         run: |
           mkdir pkg
@@ -37,24 +42,103 @@ jobs:
           copy THIRD-PARTY.txt pkg\
           copy README.md pkg\
           Compress-Archive pkg\* ChannelTap-win64.zip
-
       - uses: actions/upload-artifact@v4
         with:
           name: ChannelTap-win64
           path: ChannelTap-win64.zip
 
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B b -G Xcode -DSMTG_CODE_SIGN_IDENTITY_MAC=-
+      - name: Build
+        run: |
+          set -o pipefail
+          cmake --build b --config Release --target ChannelTap engine_test validator -- -quiet
+      - name: Universal and signed (ad hoc)
+        run: |
+          codesign --force --deep --sign - b/VST3/Release/ChannelTap.vst3
+          codesign --verify --deep --strict --verbose=2 b/VST3/Release/ChannelTap.vst3
+          lipo -archs b/VST3/Release/ChannelTap.vst3/Contents/MacOS/ChannelTap | tee archs.txt
+          grep -q x86_64 archs.txt && grep -q arm64 archs.txt
+      - name: VST3 validator
+        run: b/bin/Release/validator b/VST3/Release/ChannelTap.vst3
+      - name: Engine tests (no audio device here)
+        run: |
+          mkdir t
+          b/bin/Release/engine_test t nodevice
+      - name: pluginval
+        run: |
+          curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_macOS.zip"
+          unzip -q pv.zip -d pv
+          pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3"
+      - name: Package
+        run: |
+          mkdir pkg
+          cp -R b/VST3/Release/ChannelTap.vst3 pkg/
+          cp LICENSE pkg/LICENSE.txt
+          cp THIRD-PARTY.txt README.md pkg/
+          ditto -c -k pkg ChannelTap-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChannelTap-macos-universal
+          path: ChannelTap-macos-universal.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libx11-dev libx11-xcb-dev libxcb-util-dev libxcb-cursor-dev \
+            libxcb-keysyms1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libfontconfig1-dev \
+            libcairo2-dev libpango1.0-dev libglib2.0-dev libgtkmm-3.0-dev libsqlite3-dev libexpat1-dev libwayland-dev \
+            wayland-protocols xvfb pulseaudio
+      - name: Configure
+        run: cmake -S . -B b -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build b --target ChannelTap engine_test validator -j 4
+      - name: VST3 validator
+        run: b/bin/Release/validator b/VST3/Release/ChannelTap.vst3
+      - name: Engine tests (device test plays into a virtual PulseAudio device)
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=test
+          pactl set-default-sink test
+          mkdir t
+          b/bin/Release/engine_test t
+      - name: pluginval
+        run: |
+          curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_Linux.zip"
+          unzip -q pv.zip -d pv
+          xvfb-run -a pv/pluginval --strictness-level 10 --validate-in-process --verbose --validate "$PWD/b/VST3/Release/ChannelTap.vst3"
+      - name: Package
+        run: |
+          mkdir pkg
+          cp -R b/VST3/Release/ChannelTap.vst3 pkg/
+          cp LICENSE pkg/LICENSE.txt
+          cp THIRD-PARTY.txt README.md pkg/
+          (cd pkg && zip -qr ../ChannelTap-linux-x64.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChannelTap-linux-x64
+          path: ChannelTap-linux-x64.zip
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ChannelTap-win64
+          merge-multiple: true
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" ChannelTap-win64.zip --repo "$GITHUB_REPOSITORY" --title "ChannelTap $TAG" --generate-notes
+        run: gh release create "$TAG" ChannelTap-*.zip --repo "$GITHUB_REPOSITORY" --title "ChannelTap $TAG" --generate-notes

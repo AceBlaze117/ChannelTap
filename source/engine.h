@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ChannelTap - records a stereo channel to a WAV file, or plays it on a Windows device.
+// ChannelTap - records a stereo channel to a WAV file, or plays it on an audio device.
 // The engine knows nothing about VST, so the tests can drive it directly.
+// All text is UTF-8.
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -18,15 +20,18 @@ struct Settings
 {
 	Mode mode = Mode::File;
 	Depth depth = Depth::Int24;
-	int bufferMs = 100;     // device mode: how much audio is queued before playing
-	std::wstring deviceId;  // empty = Windows default device
-	std::wstring path;      // file mode: chosen name; existing files are never overwritten
+	int bufferMs = 100;    // device mode: how much audio is queued before playing
+	std::string deviceId;  // empty = system default device
+	std::string path;      // file mode: chosen name; existing files are never overwritten
 };
 
-struct DeviceInfo { std::wstring id, name; };
-std::vector<DeviceInfo> listDevices ();
+struct DeviceInfo { std::string id, name; };
+std::vector<DeviceInfo> listDevices (); // one of the device_*.cpp files
 
-// Lock-free queue of stereo frames: one writer (audio thread), one reader (worker thread).
+std::u16string toUtf16 (const std::string&);
+std::string toUtf8 (const std::u16string&);
+
+// Lock-free queue of stereo frames: one writer (audio thread), one reader (worker or device thread).
 class StereoFifo
 {
 public:
@@ -42,6 +47,24 @@ private:
 	std::atomic<uint64_t> w {0}, r {0};
 };
 
+// Reads the queue for a device. The host and the device run on different clocks: the queue level
+// steers a tiny speed correction (at most 0.5 %), so the delay stays constant without clicks.
+class DriftReader
+{
+public:
+	DriftReader (StereoFifo& f, int bufferMs, uint32_t sr);
+	size_t render (float* out, size_t n); // always fills n stereo frames; returns how many are real audio
+private:
+	StereoFifo& fifo;
+	const uint32_t rate;
+	const double target;
+	double level, phase = 0;
+	float h[4][2] = {};
+	bool waiting = true;
+	std::vector<float> in;
+	size_t inPos = 0, inLen = 0;
+};
+
 class Engine
 {
 public:
@@ -52,12 +75,11 @@ public:
 	bool start ();
 	void stop ();
 	bool isRunning () const { return running.load (); }
-	std::wstring status () const;
-	std::wstring currentFile () const; // file really being written (or last written)
+	std::string status () const;
+	std::string currentFile () const; // file really being written (or last written)
 	Settings settings () const;
 	void setSettings (const Settings&);
 	void setSampleRate (double sr);
-	double sampleRate () const { return rate; }
 
 	// audio thread: never blocks in real time; in offline render it waits for the disk
 	void push (const float* L, const float* R, size_t n, bool offline);
@@ -66,9 +88,9 @@ public:
 	uint64_t framesLost () const { return lost.load (); }
 
 private:
-	void fileThread (void* handle, std::wstring path, Depth depth, uint32_t sr);
-	void deviceThread (std::wstring id, int bufferMs, uint32_t sr);
-	void fail (const std::wstring& text);
+	void fileThread (FILE* file, Depth depth, uint32_t sr);
+	void deviceThread (std::string id, int bufferMs, uint32_t sr); // in the device_*.cpp files
+	void fail (const std::string& text);
 
 	StereoFifo fifo;
 	std::thread worker;
@@ -76,8 +98,8 @@ private:
 	std::atomic<uint64_t> done {0}, lost {0};
 	mutable std::mutex lock; // settings and text, never taken on the audio thread
 	Settings cfg;
-	std::wstring error, filePath;
-	double rate = 44100;
+	std::string error, filePath;
+	std::atomic<double> rate {44100};
 };
 
 } // namespace channeltap
