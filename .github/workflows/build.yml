@@ -29,10 +29,11 @@ jobs:
           b\bin\Release\engine_test.exe t nodevice
       - name: pluginval
         run: |
-          Invoke-WebRequest "$env:PLUGINVAL/pluginval_Windows.zip" -OutFile pv.zip
+          Invoke-WebRequest "$env:PLUGINVAL/pluginval_Windows.zip" -OutFile pv.zip -MaximumRetryCount 5 -RetryIntervalSec 5
           Expand-Archive pv.zip pv
           $p = Start-Process pv\pluginval.exe -ArgumentList "--strictness-level 10 --validate-in-process --verbose --validate $pwd\b\VST3\Release\ChannelTap.vst3" -Wait -PassThru -NoNewWindow -RedirectStandardOutput pv.txt
           Get-Content pv.txt
+          if ($p.ExitCode -ne 0) { echo "::error::$((Get-Content pv.txt -Tail 20) -join '%0A')" }
           exit $p.ExitCode
       - name: Package
         run: |

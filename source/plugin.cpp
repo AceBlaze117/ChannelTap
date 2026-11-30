@@ -65,6 +65,19 @@ class RunLoop : public VSTGUI::IRunLoop, public VSTGUI::AtomicReferenceCounted
 
 public:
 	explicit RunLoop (FUnknown* host) : loop (host) {}
+	~RunLoop () noexcept override
+	{
+		for (auto& e : events) // nothing may stay registered with the host
+		{
+			loop->unregisterEventHandler (e);
+			retire (e, retiredEvents ());
+		}
+		for (auto& t : timers)
+		{
+			loop->unregisterTimer (t);
+			retire (t, retiredTimers ());
+		}
+	}
 	bool valid () const { return loop != nullptr; }
 	bool registerEventHandler (int fd, VSTGUI::IEventHandler* g) override
 	{
@@ -80,12 +93,8 @@ public:
 		for (size_t i = 0; loop && i < events.size (); ++i)
 			if (events[i]->gui == g)
 			{
-				// Some hosts (JUCE) still deliver an event queued before this call. The handler must not be
-				// deleted: it is kept, doing nothing. This is one small object per closed window.
-				static std::vector<IPtr<Event>> retired;
 				loop->unregisterEventHandler (events[i]);
-				events[i]->gui = nullptr;
-				retired.push_back (events[i]);
+				retire (events[i], retiredEvents ());
 				events.erase (events.begin () + i);
 				return true;
 			}
@@ -93,10 +102,23 @@ public:
 	}
 	bool registerTimer (uint64_t ms, VSTGUI::ITimerHandler* g) override
 	{
-		auto h = owned (new Timer);
-		h->gui = g;
-		if (!loop || loop->registerTimer (h, ms) != kResultTrue)
+		if (!loop)
 			return false;
+		IPtr<Timer> h;
+		auto& spare = retiredTimers ();
+		if (spare.size () > 64) // the oldest one has been idle long enough
+		{
+			h = spare.front ();
+			spare.erase (spare.begin ());
+		}
+		else
+			h = owned (new Timer);
+		h->gui = g;
+		if (loop->registerTimer (h, ms) != kResultTrue)
+		{
+			retire (h, spare);
+			return false;
+		}
 		timers.push_back (h);
 		return true;
 	}
@@ -106,6 +128,7 @@ public:
 			if (timers[i]->gui == g)
 			{
 				loop->unregisterTimer (timers[i]);
+				retire (timers[i], retiredTimers ());
 				timers.erase (timers.begin () + i);
 				return true;
 			}
@@ -113,6 +136,15 @@ public:
 	}
 
 private:
+	// Some hosts still deliver an event or a tick that was queued before the handler was unregistered.
+	// So handlers are never deleted: they are kept, doing nothing, and timers are used again later.
+	static std::vector<IPtr<Event>>& retiredEvents () { static auto* v = new std::vector<IPtr<Event>>; return *v; }
+	static std::vector<IPtr<Timer>>& retiredTimers () { static auto* v = new std::vector<IPtr<Timer>>; return *v; }
+	template <class T> static void retire (IPtr<T>& h, std::vector<IPtr<T>>& list)
+	{
+		h->gui = nullptr;
+		list.push_back (h);
+	}
 	std::vector<IPtr<Event>> events;
 	std::vector<IPtr<Timer>> timers;
 	FUnknownPtr<Linux::IRunLoop> loop;
@@ -142,7 +174,7 @@ static bool installLoop (FUnknown* frameHost, FUnknown* contextHost)
 static void removeLoop ()
 {
 	if (auto* f = VSTGUI::getPlatformFactory ().asLinuxFactory ())
-		f->setRunLoop (gSdkLoop);
+		f->setRunLoop (gSdkLoop ? gSdkLoop : VSTGUI::makeOwned<RunLoop> (nullptr)); // VSTGUI does not expect none
 	gSdkLoop = nullptr;
 }
 #endif
