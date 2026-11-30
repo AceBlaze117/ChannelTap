@@ -191,12 +191,14 @@ int main (int argc, char** argv)
 			{
 				e.push (z.data (), z.data (), z.size (), false);
 				++k;
+				if (k % 50 == 0)
+					printf (" %.2f", e.framesDone () / sr); // progress every half second
 			}
 			else
 				sleepMs (1);
 		}
 		const double played = e.framesDone () / sr;
-		printf ("device %.0f Hz: played %.2f of %.0f s, lost %llu, status: %s\n", sr, played, secs, (unsigned long long)e.framesLost (), e.status ().c_str ());
+		printf ("\ndevice %.0f Hz: played %.2f of %.0f s, lost %llu, status: %s\n", sr, played, secs, (unsigned long long)e.framesLost (), e.status ().c_str ());
 		CHECK (e.isRunning ()); CHECK (played > secs - 0.7 && e.framesLost () == 0);
 		e.stop ();
 	}

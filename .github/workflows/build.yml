@@ -119,7 +119,7 @@ jobs:
           pactl load-module module-null-sink sink_name=test
           pactl set-default-sink test
           mkdir t
-          b/bin/Release/engine_test t 2>&1 | tee log
+          b/bin/Release/engine_test t 2>&1 | tee log || { pactl list sinks short >> log; exit 1; }
       - name: pluginval
         run: |
           curl -fsSL -o pv.zip "$PLUGINVAL/pluginval_Linux.zip"
