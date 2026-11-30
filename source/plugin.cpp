@@ -174,7 +174,11 @@ static bool installLoop (FUnknown* frameHost, FUnknown* contextHost)
 static void removeLoop ()
 {
 	if (auto* f = VSTGUI::getPlatformFactory ().asLinuxFactory ())
-		f->setRunLoop (gSdkLoop ? gSdkLoop : VSTGUI::makeOwned<RunLoop> (nullptr)); // VSTGUI does not expect none
+	{
+		if (!gSdkLoop) // VSTGUI does not expect none
+			gSdkLoop = VSTGUI::makeOwned<RunLoop> (nullptr);
+		f->setRunLoop (gSdkLoop);
+	}
 	gSdkLoop = nullptr;
 }
 #endif
