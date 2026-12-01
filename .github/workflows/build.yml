@@ -29,7 +29,9 @@ jobs:
           b\bin\Release\engine_test.exe t nodevice
       - name: pluginval
         run: |
-          Invoke-WebRequest "$env:PLUGINVAL/pluginval_Windows.zip" -OutFile pv.zip -MaximumRetryCount 5 -RetryIntervalSec 5
+          # curl, because Invoke-WebRequest breaks on its own retries ("request message was already sent").
+          curl.exe -fsSL --retry 8 --retry-all-errors --retry-delay 10 -o pv.zip "$env:PLUGINVAL/pluginval_Windows.zip"
+          if ($LASTEXITCODE -ne 0) { echo "::error::pluginval download failed (curl exit $LASTEXITCODE)"; exit 1 }
           Expand-Archive pv.zip pv
           $p = Start-Process pv\pluginval.exe -ArgumentList "--strictness-level 10 --validate-in-process --verbose --validate $pwd\b\VST3\Release\ChannelTap.vst3" -Wait -PassThru -NoNewWindow -RedirectStandardOutput pv.txt
           Get-Content pv.txt
