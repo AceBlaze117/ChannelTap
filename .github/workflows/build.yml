@@ -62,6 +62,8 @@ jobs:
           cmake --build b --config Release --target ChannelTap engine_test validator -- -quiet 2>&1 | tee log
       - name: Universal and signed (ad hoc)
         run: |
+          # The SDK signs moduleinfo.json by itself, which leaves metadata that would end up as a ._ file in the zip.
+          xattr -cr b/VST3/Release/ChannelTap.vst3
           codesign --force --deep --sign - b/VST3/Release/ChannelTap.vst3
           codesign --verify --deep --strict --verbose=2 b/VST3/Release/ChannelTap.vst3
           lipo -archs b/VST3/Release/ChannelTap.vst3/Contents/MacOS/ChannelTap | tee archs.txt
@@ -83,7 +85,22 @@ jobs:
           cp -R b/VST3/Release/ChannelTap.vst3 pkg/
           cp LICENSE pkg/LICENSE.txt
           cp THIRD-PARTY.txt README.md pkg/
-          ditto -c -k pkg ChannelTap-macos-universal.zip
+          ditto -c -k --norsrc --noextattr --noqtn pkg ChannelTap-macos-universal.zip
+      - name: Check the zip as a user would unpack it
+        run: |
+          zipinfo -1 ChannelTap-macos-universal.zip | tee log
+          if grep -E '(^|/)\._|__MACOSX' log; then echo "stray metadata in the zip" | tee -a log; exit 1; fi
+          mkdir u1 u2
+          ditto -x -k ChannelTap-macos-universal.zip u1
+          unzip -q ChannelTap-macos-universal.zip -d u2
+          for p in u1/ChannelTap.vst3 u2/ChannelTap.vst3; do
+            codesign --verify --deep --strict --verbose=2 "$p" 2>&1 | tee log
+            /usr/libexec/PlistBuddy -c 'Print :CFBundlePackageType' "$p/Contents/Info.plist" | tee log
+            grep -qx BNDL log
+            head -c 8 "$p/Contents/PkgInfo" | tee log
+            grep -q '^BNDL' log
+            b/bin/Release/validator "$p" 2>&1 | tee log
+          done
       - name: Show the end of the log on failure
         if: failure()
         run: |

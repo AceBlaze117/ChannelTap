@@ -6,7 +6,7 @@ if(APPLE OR CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
     set(CMAKE_OSX_ARCHITECTURES "x86_64;arm64" CACHE STRING "")
 endif()
 
-project(ChannelTap VERSION 1.1.0 LANGUAGES C CXX)
+project(ChannelTap VERSION 1.1.1 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJCXX)
 endif()
@@ -83,6 +83,9 @@ else()
         BUNDLE_IDENTIFIER "io.github.aceblaze117.channeltap"
         COMPANY_NAME "ChannelTap"
     )
+    # CMake's own template says APPL (an app); a plugin is a BNDL.
+    set_target_properties(ChannelTap PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resource/Info.plist.in")
 endif()
 
 add_executable(engine_test test/engine_test.cpp source/engine.cpp ${device_source})
