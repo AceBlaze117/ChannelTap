@@ -8,7 +8,7 @@ unchanged, and while it runs it either
 
 | System | Download | State |
 |---|---|---|
-| Windows 10/11, 64-bit | `ChannelTap-win64.zip` | Used in Ableton Live 12 (version 1.0.0) |
+| Windows 10/11, 64-bit | `ChannelTap-win64.zip` | Used in Ableton Live 12 (version 1.1.0) |
 | macOS 11 or later, Intel and Apple Silicon | `ChannelTap-macos-universal.zip` | **Beta**: not yet tried in a DAW |
 | Linux x64 (built on Ubuntu 22.04) | `ChannelTap-linux-x64.zip` | **Beta**: not yet tried in a DAW |
 
